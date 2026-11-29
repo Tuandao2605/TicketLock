@@ -3,6 +3,8 @@ package com.ticketlock.reservation.service;
 import java.sql.Timestamp;
 import java.sql.PreparedStatement;
 import java.time.Instant;
+import java.time.Clock;
+import java.time.temporal.ChronoUnit;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
@@ -18,14 +20,16 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class ReservationService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
+    private final Clock clock;
     private final int maxSeats;
     private final long holdSeconds;
 
-    public ReservationService(JdbcTemplate jdbc, PlatformTransactionManager manager,
+    public ReservationService(JdbcTemplate jdbc, PlatformTransactionManager manager, Clock clock,
             @Value("${ticketlock.reservation.max-seats:6}") int maxSeats,
             @Value("${ticketlock.reservation.hold-seconds:600}") long holdSeconds) {
         if (maxSeats < 1 || maxSeats > 6 || holdSeconds < 1) throw new IllegalArgumentException("Invalid reservation configuration");
         this.jdbc = jdbc;
+        this.clock = clock;
         this.maxSeats = maxSeats;
         this.holdSeconds = holdSeconds;
         this.transaction = new TransactionTemplate(manager);
@@ -62,13 +66,12 @@ public class ReservationService {
         for (Seat seat : seats) total = Math.addExact(total, seat.amount());
         UUID reservationId = UUID.randomUUID();
         long totalAmount = total;
-        var times = jdbc.queryForObject("""
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        Instant expiresAt = now.plusSeconds(holdSeconds);
+        jdbc.update("""
                 INSERT INTO reservations (id, show_id, owner_id, created_at, expires_at, currency, total_amount)
-                SELECT ?, ?, ?, t.now, t.now + (? * interval '1 second'), ?, ?
-                FROM (SELECT clock_timestamp() AS now) t
-                RETURNING created_at, expires_at
-                """, (rs, row) -> new HoldTimes(rs.getTimestamp(1).toInstant(), rs.getTimestamp(2).toInstant()),
-                reservationId, showId, ownerId, holdSeconds, currency, totalAmount);
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, reservationId, showId, ownerId, Timestamp.from(now), Timestamp.from(expiresAt), currency, totalAmount);
         int inserted = jdbc.update(connection -> {
             PreparedStatement statement = connection.prepareStatement("""
                     INSERT INTO reservation_seats (reservation_id, show_id, show_seat_id, price_amount, currency)
@@ -86,20 +89,19 @@ public class ReservationService {
                     WHERE show_id=? AND id = ANY(?) AND status='AVAILABLE'
                     """);
             statement.setObject(1, reservationId);
-            statement.setTimestamp(2, Timestamp.from(times.expiresAt()));
+            statement.setTimestamp(2, Timestamp.from(expiresAt));
             statement.setObject(3, showId);
             statement.setArray(4, connection.createArrayOf("uuid", ids.toArray()));
             return statement;
         });
         if (inserted != ids.size() || updated != ids.size()) throw new IllegalStateException("Seat selection changed");
         jdbc.update("UPDATE shows SET seat_map_version=seat_map_version+1 WHERE id=?", showId);
-        return new Hold(reservationId, showId, ownerId, times.createdAt(), times.expiresAt(), currency, total,
+        return new Hold(reservationId, showId, ownerId, now, expiresAt, 0, currency, total,
                 seats.stream().map(s -> new HeldSeat(s.id(), s.amount(), s.currency())).toList());
     }
 
-    private record HoldTimes(Instant createdAt, Instant expiresAt) { }
     private record Seat(UUID id, String status, Long amount, String currency) { }
     public record HeldSeat(UUID showSeatId, long priceAmount, String currency) { }
-    public record Hold(UUID id, UUID showId, UUID ownerId, Instant createdAt, Instant expiresAt,
+    public record Hold(UUID id, UUID showId, UUID ownerId, Instant createdAt, Instant expiresAt, long version,
                        String currency, long totalAmount, List<HeldSeat> seats) { }
 }

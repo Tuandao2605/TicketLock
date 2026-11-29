@@ -8,6 +8,11 @@ import com.ticketlock.event.service.EventService;
 import com.ticketlock.event.service.SeatLayoutService;
 import com.ticketlock.inventory.repository.ShowSeatRepository;
 import com.ticketlock.reservation.service.ReservationService;
+import com.ticketlock.reservation.service.ReservationLifecycleService;
+import com.ticketlock.reservation.service.ReservationLifecycleService.Result;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import org.springframework.transaction.PlatformTransactionManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -30,6 +35,11 @@ class ReservationIntegrationTests {
     @Autowired ReservationService reservations;
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate transactions;
+    @Autowired PlatformTransactionManager transactionManager;
+
+    private ReservationLifecycleService lifecycleAt(Instant instant) {
+        return new ReservationLifecycleService(jdbc, Clock.fixed(instant, ZoneOffset.UTC), transactionManager, 100);
+    }
 
     private record Fixture(UUID event, UUID show, List<UUID> seats) { }
     private Fixture fixture() { return fixture(List.of("A1", "A2")); }
@@ -139,6 +149,108 @@ class ReservationIntegrationTests {
             jdbc.execute("DROP FUNCTION IF EXISTS " + function + "()");
             clean(f);
         }
+    }
+
+    @Test void deadlineIsCheckedWithoutWaitingForWorker() {
+        Fixture f = fixture();
+        try {
+            var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var before = lifecycleAt(hold.expiresAt().minusNanos(1000));
+            var at = lifecycleAt(hold.expiresAt());
+            assertEquals(Result.NOT_DUE, before.expire(hold.id(), hold.version()));
+            assertEquals(Result.EXPIRED, at.confirm(hold.id(), hold.version()));
+            assertEquals("HELD", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+            assertEquals(Result.APPLIED, at.expire(hold.id(), hold.version()));
+            assertEquals(Result.STALE, at.expire(hold.id(), hold.version()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+        } finally { clean(f); }
+    }
+
+    @Test void staleCommandsCannotTouchNewHold() {
+        Fixture f = fixture();
+        try {
+            var old = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var lifecycle = lifecycleAt(old.createdAt());
+            long before = jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show());
+            assertEquals(Result.APPLIED, lifecycle.release(old.id(), old.version()));
+            assertEquals(Result.STALE, lifecycle.release(old.id(), old.version()));
+            var newer = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var later = lifecycleAt(old.expiresAt());
+            assertEquals(Result.STALE, later.expire(old.id(), old.version()));
+            assertEquals(Result.STALE, later.release(old.id(), old.version()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, newer.id()));
+            assertEquals(before + 2, jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show()));
+        } finally { clean(f); }
+    }
+
+    @Test void expiredHoldCannotReleaseItsReplacement() {
+        Fixture f = fixture();
+        try {
+            var old = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var lifecycle = lifecycleAt(old.expiresAt());
+            assertEquals(Result.STALE, lifecycle.expire(old.id(), old.version() + 1));
+            assertEquals(Result.APPLIED, lifecycle.expire(old.id(), old.version()));
+            var newer = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            assertEquals(Result.STALE, lifecycle.expire(old.id(), old.version()));
+            assertEquals(Result.STALE, lifecycle.release(old.id(), old.version()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, newer.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void lifecycleWriteFailureRollsBackAllChanges() {
+        Fixture f = fixture();
+        try {
+            var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            jdbc.update("UPDATE shows SET seat_map_version=? WHERE id=?", Long.MAX_VALUE, f.show());
+            assertThrows(org.springframework.dao.DataAccessException.class,
+                    () -> lifecycleAt(hold.createdAt()).release(hold.id(), hold.version()));
+            assertEquals("HELD", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+            assertEquals(0L, jdbc.queryForObject("SELECT version FROM reservations WHERE id=?", Long.class, hold.id()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, hold.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void confirmBeforeDeadlineIsAtomicAndRepeatIsStale() {
+        Fixture f = fixture();
+        try {
+            var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var lifecycle = lifecycleAt(hold.expiresAt().minusNanos(1000));
+            assertEquals(Result.APPLIED, lifecycle.confirm(hold.id(), hold.version()));
+            assertEquals(Result.STALE, lifecycle.confirm(hold.id(), hold.version()));
+            assertEquals(Result.STALE, lifecycle.release(hold.id(), hold.version()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='SOLD' AND hold_expires_at IS NULL", Integer.class, hold.id()));
+            assertEquals("CONFIRMED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void workerIsRepeatableAndRechecksDeadline() {
+        Fixture f = fixture();
+        try {
+            var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            lifecycleAt(hold.expiresAt().minusNanos(1000)).expireDue();
+            assertEquals("HELD", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+            var worker = lifecycleAt(hold.expiresAt());
+            worker.expireDue(); worker.expireDue();
+            assertEquals("EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+            assertEquals(1L, jdbc.queryForObject("SELECT version FROM reservations WHERE id=?", Long.class, hold.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void confirmAndExpireRaceHasOneWinner() throws Exception {
+        Fixture f = fixture();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var before = lifecycleAt(hold.expiresAt().minusNanos(1000));
+            var at = lifecycleAt(hold.expiresAt());
+            CountDownLatch start = new CountDownLatch(1);
+            var confirm = pool.submit(() -> { start.await(); return before.confirm(hold.id(), hold.version()); });
+            var expire = pool.submit(() -> { start.await(); return at.expire(hold.id(), hold.version()); });
+            start.countDown();
+            Result c = confirm.get(15, TimeUnit.SECONDS), e = expire.get(15, TimeUnit.SECONDS);
+            assertTrue((c == Result.APPLIED && e == Result.STALE) || (c == Result.STALE && e == Result.APPLIED));
+            assertEquals(c == Result.APPLIED ? "CONFIRMED" : "EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
+        } finally { pool.shutdownNow(); clean(f); }
     }
 
     @Test void concurrentHoldsHaveOneWinner() throws Exception {

@@ -207,6 +207,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-010 — Expire, release và confirm có điều kiện
 
+**Trạng thái: REVIEW** — [triển khai và kiểm thử](sprint-03/ADV_010_LIFECYCLE.md) ngày 28/11/2026.
+
 - **P0 · L · Phụ thuộc:** ADV-009.
 - **Quyết định:** Dùng deadline theo server và conditional update theo reservation/version; worker chỉ dọn dẹp, không quyết định tính hợp lệ của hold.
 - **Phạm vi:** mọi lệnh mang reservation/version; expiry worker có thể chạy lặp;

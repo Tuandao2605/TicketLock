@@ -41,6 +41,10 @@ Các response 429/503 không khẳng định rate limit hay queue đã được 
 - ADV-009–012 phải kiểm thử PostgreSQL với hai request tranh ghế, rollback nhóm, deadline, stale command và ownership. Booking độc nhất theo reservation được thực thi ở ADV-013.
 - Đặc tả này chưa mô hình hóa payment, phát vé, realtime, Kafka hay API tách service. Không xem booking PENDING là thanh toán thành công.
 
+## Quy tắc lifecycle nội bộ (ADV-010)
+
+Theo đồng hồ server, confirm chỉ thành công khi `now < expiresAt`; ở đúng deadline hoặc sau đó trả hết hạn dù worker chưa dọn. Expire chỉ thực hiện khi `now >= expiresAt`. Release có thể dọn reservation còn HELD sau deadline; lệnh lặp hoặc version cũ không tạo chuyển trạng thái mới. Đây là hành vi service nội bộ, chưa có endpoint công khai hoặc ownership cho các lệnh này.
+
 ## Snapshot và migration giá (ADV-007)
 
 Version snapshot tăng khi import layout hoặc đặt giá qua service; đọc snapshot khóa show trong transaction để quan sát nhất quán với các thao tác này. ADV-009 phải đồng bộ thay đổi trạng thái ghế với phiên bản snapshot trong cùng transaction; ADV-007 chưa cung cấp hold.
