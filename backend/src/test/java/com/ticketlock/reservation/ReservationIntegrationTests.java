@@ -8,6 +8,11 @@ import com.ticketlock.event.service.EventService;
 import com.ticketlock.event.service.SeatLayoutService;
 import com.ticketlock.inventory.repository.ShowSeatRepository;
 import com.ticketlock.reservation.service.ReservationService;
+import com.ticketlock.reservation.repository.ReservationWriteRepository;
+import com.ticketlock.reservation.service.OwnedReservationService;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import com.ticketlock.reservation.service.ReservationRequestService;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.web.servlet.MockMvc;
@@ -41,14 +46,16 @@ class ReservationIntegrationTests {
     @Autowired EventService eventService;
     @Autowired ShowSeatRepository seats;
     @Autowired ReservationService reservations;
+    @Autowired ReservationWriteRepository reservationWrites;
     @Autowired ReservationRequestService requests;
+    @Autowired OwnedReservationService owned;
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate transactions;
     @Autowired PlatformTransactionManager transactionManager;
 
     private ReservationLifecycleService lifecycleAt(Instant instant) {
-        return new ReservationLifecycleService(jdbc, Clock.fixed(instant, ZoneOffset.UTC), transactionManager, 100);
+        return new ReservationLifecycleService(reservationWrites, Clock.fixed(instant, ZoneOffset.UTC), transactionManager, 100);
     }
 
     private record Fixture(UUID event, UUID show, List<UUID> seats) { }
@@ -360,6 +367,83 @@ class ReservationIntegrationTests {
             mvc.perform(get("/api/v1/reservation-requests").with(user(a).roles("CUSTOMER")).header("Idempotency-Key", key)).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
             assertEquals(UUID.fromString(a), jdbc.queryForObject("SELECT owner_id FROM reservations WHERE show_id=?", UUID.class, f.show()));
         } finally { clean(f); }
+    }
+
+    @Test void ownedEndpointsEnforceOwnershipCsrfAndVersion() throws Exception {
+        Fixture f = fixture();
+        try {
+            UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            assertNotNull(csrfCookie);
+            String path = "/api/v1/reservations/" + hold.id();
+            mvc.perform(get(path)).andExpect(status().isUnauthorized());
+            mvc.perform(get(path).with(user(other.toString()).roles("CUSTOMER"))).andExpect(status().isForbidden());
+            mvc.perform(get(path).with(user(owner.toString()).roles("ADMIN"))).andExpect(status().isForbidden());
+            mvc.perform(delete(path).with(user(owner.toString()).roles("CUSTOMER")).header("X-Reservation-Version", "0")).andExpect(status().isForbidden());
+            mvc.perform(delete(path).with(user(owner.toString()).roles("ADMIN")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "0")).andExpect(status().isForbidden());
+            mvc.perform(delete(path).with(user(owner.toString()).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())).andExpect(status().isBadRequest());
+            mvc.perform(get("/api/v1/reservations/" + UUID.randomUUID()).with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isNotFound());
+            mvc.perform(delete(path).with(user(other.toString()).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "0")).andExpect(status().isForbidden());
+            mvc.perform(delete(path).with(user(owner.toString()).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "1")).andExpect(status().isConflict());
+            mvc.perform(get(path).with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.version").value(0)).andExpect(jsonPath("$.status").value("HELD"));
+            mvc.perform(delete(path).with(user(owner.toString()).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "0")).andExpect(status().isNoContent());
+            var newer = reservations.hold(f.show(), other, f.seats());
+            mvc.perform(delete(path).with(user(owner.toString()).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "0")).andExpect(status().isNoContent());
+            mvc.perform(get(path).with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED")).andExpect(jsonPath("$.version").value(1));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, newer.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void ownershipIsEnforcedInServiceEvenWithoutController() {
+        Fixture f = fixture();
+        try {
+            UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(other.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.get(hold.id()));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.cancel(hold.id(), hold.version()));
+            SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.get(hold.id()));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.cancel(hold.id(), hold.version()));
+        } finally { SecurityContextHolder.clearContext(); clean(f); }
+    }
+
+    @Test void manyRequestsForOneSeatProduceOneHold() throws Exception {
+        Fixture f = fixture(); ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            long baseline = jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show());
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Boolean>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < 8; i++) futures.add(pool.submit(() -> { start.await(); try {
+                reservations.hold(f.show(), UUID.randomUUID(), List.of(f.seats().get(0))); return true;
+            } catch (IllegalStateException expected) { return false; } }));
+            start.countDown(); int winners = 0;
+            for (var future : futures) if (future.get(15, TimeUnit.SECONDS)) winners++;
+            assertEquals(1, winners);
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='HELD'", Integer.class, f.show()));
+            assertEquals(baseline + 1, jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show()));
+        } finally { pool.shutdownNow(); clean(f); }
+    }
+
+    @Test void overlappingGroupsHaveOneWinnerAndNoPartialHold() throws Exception {
+        Fixture f = fixture(List.of("A1", "A2", "A3")); ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            long baseline = jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show());
+            long versions = jdbc.queryForObject("SELECT sum(version) FROM show_seats WHERE show_id=?", Long.class, f.show());
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<Boolean> first = () -> { start.await(); try { reservations.hold(f.show(), UUID.randomUUID(), f.seats().subList(0, 2)); return true; } catch (IllegalStateException ex) { return false; } };
+            Callable<Boolean> second = () -> { start.await(); try { reservations.hold(f.show(), UUID.randomUUID(), f.seats().subList(1, 3)); return true; } catch (IllegalStateException ex) { return false; } };
+            var a = pool.submit(first); var b = pool.submit(second); start.countDown();
+            assertNotEquals(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM reservation_seats WHERE show_id=?", Integer.class, f.show()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='HELD'", Integer.class, f.show()));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+            assertEquals(versions + 2, jdbc.queryForObject("SELECT sum(version) FROM show_seats WHERE show_id=?", Long.class, f.show()));
+            assertEquals(baseline + 1, jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show()));
+        } finally { pool.shutdownNow(); clean(f); }
     }
 
     @Test void concurrentHoldsHaveOneWinner() throws Exception {

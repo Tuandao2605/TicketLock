@@ -4,12 +4,13 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.sql.Timestamp;
+import com.ticketlock.reservation.repository.ReservationRequestRepository;
+import com.ticketlock.reservation.repository.ReservationRequestRepository.Stored;
+import com.ticketlock.reservation.repository.ReservationReadRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -17,14 +18,16 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class ReservationRequestService {
-    private final JdbcTemplate jdbc;
+    private final ReservationRequestRepository repository;
+    private final ReservationReadRepository reads;
     private final ReservationService reservations;
     private final Clock clock;
     private final TransactionTemplate transaction;
 
-    public ReservationRequestService(JdbcTemplate jdbc, ReservationService reservations, Clock clock,
+    public ReservationRequestService(ReservationRequestRepository repository, ReservationReadRepository reads, ReservationService reservations, Clock clock,
             PlatformTransactionManager manager) {
-        this.jdbc = jdbc;
+        this.repository = repository;
+        this.reads = reads;
         this.reservations = reservations;
         this.clock = clock;
         transaction = new TransactionTemplate(manager);
@@ -47,10 +50,6 @@ public class ReservationRequestService {
     public record Outcome(String status, Reservation reservation, Error error, int httpStatus) {
     }
 
-    private record Stored(byte[] fingerprint, UUID reservationId, Integer errorStatus, String errorCode,
-            String errorMessage, String traceId) {
-    }
-
     public Outcome create(UUID owner, String key, UUID show, List<UUID> ids, String traceId) {
         byte[] keyHash = keyHash(key);
         List<UUID> ordered = reservations.validateSelection(show, owner, ids);
@@ -69,9 +68,7 @@ public class ReservationRequestService {
             }
             try {
                 ReservationService.Hold hold = reservations.holdInTransaction(show, owner, ordered);
-                jdbc.update(
-                        "INSERT INTO reservation_requests (owner_id,key_hash,fingerprint,reservation_id,completed_at) VALUES (?,?,?,?,?)",
-                        owner, keyHash, fingerprint, hold.id(), Timestamp.from(clock.instant()));
+                repository.saveSuccess(owner, keyHash, fingerprint, hold.id(), clock.instant());
                 return new Outcome("COMPLETED", fromHold(hold), null, 201);
             } catch (ReservationService.InvalidSeat ex) {
                 return saveFailure(owner, keyHash, fingerprint, 400, "INVALID_REQUEST", "Ghế không thuộc show.",
@@ -98,9 +95,7 @@ public class ReservationRequestService {
 
     private Outcome saveFailure(UUID owner, byte[] key, byte[] fingerprint, int status, String code, String message,
             String traceId) {
-        jdbc.update(
-                "INSERT INTO reservation_requests (owner_id,key_hash,fingerprint,error_status,error_code,error_message,error_trace_id,completed_at) VALUES (?,?,?,?,?,?,?,?)",
-                owner, key, fingerprint, status, code, message, traceId, Timestamp.from(clock.instant()));
+        repository.saveFailure(owner, key, fingerprint, status, code, message, traceId, clock.instant());
         return new Outcome("FAILED", null, new Error(code, message, traceId), status);
     }
 
@@ -108,17 +103,11 @@ public class ReservationRequestService {
         byte[] ownerBytes = ByteBuffer.allocate(16).putLong(owner.getMostSignificantBits())
                 .putLong(owner.getLeastSignificantBits()).array();
         byte[] combined = ByteBuffer.allocate(ownerBytes.length + key.length).put(ownerBytes).put(key).array();
-        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT pg_try_advisory_xact_lock(?)", Boolean.class,
-                ByteBuffer.wrap(hash(combined)).getLong()));
+        return repository.tryLock(ByteBuffer.wrap(hash(combined)).getLong());
     }
 
     private Stored find(UUID owner, byte[] key) {
-        var rows = jdbc.query(
-                "SELECT fingerprint,reservation_id,error_status,error_code,error_message,error_trace_id FROM reservation_requests WHERE owner_id=? AND key_hash=?",
-                (rs, row) -> new Stored(rs.getBytes(1), rs.getObject(2, UUID.class), (Integer) rs.getObject(3),
-                        rs.getString(4), rs.getString(5), rs.getString(6)),
-                owner, key);
-        return rows.isEmpty() ? null : rows.get(0);
+        return repository.find(owner, key).orElse(null);
     }
 
     private Outcome result(Stored stored) {
@@ -126,16 +115,13 @@ public class ReservationRequestService {
             return new Outcome("FAILED", null,
                     new Error(stored.errorCode(), stored.errorMessage(), stored.traceId()), stored.errorStatus());
         UUID id = stored.reservationId();
-        var result = jdbc.queryForObject("SELECT show_id,expires_at,total_amount,currency FROM reservations WHERE id=?",
-                (rs, row) -> new Reservation(id, rs.getObject(1, UUID.class), "HELD", rs.getTimestamp(2).toInstant(),
-                        List.of(), new Money(rs.getLong(3), rs.getString(4))),
-                id);
-        var seats = jdbc.query(
-                "SELECT show_seat_id,price_amount,currency FROM reservation_seats WHERE reservation_id=? ORDER BY show_seat_id",
-                (rs, row) -> new ReservedSeat(rs.getObject(1, UUID.class), new Money(rs.getLong(2), rs.getString(3))),
-                id);
+        var result = reads.findHeader(id).orElseThrow(() -> new IllegalStateException("Reservation not found"));
+        var seats = reads.findSeats(id).stream()
+                .map(seat -> new ReservedSeat(seat.showSeatId(), new Money(seat.priceAmount(), seat.currency())))
+                .toList();
         return new Outcome("COMPLETED",
-                new Reservation(id, result.showId(), "HELD", result.expiresAt(), seats, result.total()), null, 201);
+                new Reservation(id, result.showId(), "HELD", result.expiresAt(), seats,
+                        new Money(result.totalAmount(), result.currency())), null, 201);
     }
 
     private Reservation fromHold(ReservationService.Hold hold) {
