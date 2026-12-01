@@ -37,16 +37,29 @@ public class ReservationService {
     }
 
     public Hold hold(UUID showId, UUID ownerId, List<UUID> seatIds) {
-        if (showId == null || ownerId == null || seatIds == null || seatIds.isEmpty()
-                || seatIds.size() > maxSeats || seatIds.stream().anyMatch(java.util.Objects::isNull)
-                || new HashSet<>(seatIds).size() != seatIds.size()) throw new IllegalArgumentException("Invalid seat selection");
-        List<UUID> ordered = seatIds.stream().sorted().toList();
+        List<UUID> ordered = validateSelection(showId, ownerId, seatIds);
         return transaction.execute(status -> createHold(showId, ownerId, ordered));
     }
 
+    List<UUID> validateSelection(UUID showId, UUID ownerId, List<UUID> seatIds) {
+        if (showId == null || ownerId == null || seatIds == null || seatIds.isEmpty()
+                || seatIds.size() > maxSeats || seatIds.stream().anyMatch(java.util.Objects::isNull)
+                || new HashSet<>(seatIds).size() != seatIds.size()) throw new IllegalArgumentException("Invalid seat selection");
+        return seatIds.stream().sorted().toList();
+    }
+
+    Hold holdInTransaction(UUID showId, UUID ownerId, List<UUID> ordered) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("Transaction required");
+        return createHold(showId, ownerId, ordered);
+    }
+
+    static class InvalidSeat extends IllegalArgumentException { InvalidSeat() { super("Seat does not belong to show"); } }
+    static class Unavailable extends IllegalStateException { Unavailable() { super("Show or seat is not available"); } }
+
     private Hold createHold(UUID showId, UUID ownerId, List<UUID> ids) {
         var shows = jdbc.query("SELECT status FROM shows WHERE id = ? FOR UPDATE", (rs, row) -> rs.getString(1), showId);
-        if (shows.size() != 1 || !shows.get(0).equals("PUBLISHED")) throw new IllegalStateException("Show is not available");
+        if (shows.size() != 1 || !shows.get(0).equals("PUBLISHED")) throw new Unavailable();
         var seats = jdbc.query(connection -> {
             PreparedStatement statement = connection.prepareStatement(
                     "SELECT id, status, price_amount, currency FROM show_seats " +
@@ -56,10 +69,10 @@ public class ReservationService {
             return statement;
         }, (rs, row) -> new Seat(rs.getObject(1, UUID.class), rs.getString(2),
                 (Long) rs.getObject(3), rs.getString(4)));
-        if (seats.size() != ids.size()) throw new IllegalArgumentException("Seat does not belong to show");
+        if (seats.size() != ids.size()) throw new InvalidSeat();
         if (seats.stream().anyMatch(seat -> !seat.status().equals("AVAILABLE")
                 || seat.amount() == null || seat.currency() == null))
-            throw new IllegalStateException("Seat is not available");
+            throw new Unavailable();
         String currency = seats.get(0).currency();
         if (seats.stream().anyMatch(s -> !currency.equals(s.currency()))) throw new IllegalStateException("Mixed currencies");
         long total = 0;

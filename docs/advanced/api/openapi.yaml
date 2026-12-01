@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: |
     Event/Show API và API cấu hình layout/giá đã được triển khai ở ADV-007.
-    Reservation và Booking còn là hợp đồng dự kiến CHƯA được triển khai.
+    Tạo và tra cứu kết quả reservation đã triển khai; đọc/hủy reservation và Booking vẫn là dự kiến.
     Browser dùng session cookie hiện có; request thay đổi dùng CSRF. Bearer JWT chưa
     được hỗ trợ cho các endpoint dự kiến này. Thời gian UTC (RFC 3339, kết thúc Z),
     ID UUID. Xem contract.md để biết quyền, retry, giá và phạm vi.

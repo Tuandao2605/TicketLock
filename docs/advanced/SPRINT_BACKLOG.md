@@ -219,6 +219,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-011 — Idempotency cho tạo reservation
 
+**Trạng thái: REVIEW** — [triển khai và kiểm thử](sprint-03/ADV_011_IDEMPOTENCY.md) ngày 29/11/2026.
+
 - **P0 · M · Phụ thuộc:** ADV-009, ADV-003.
 - **Quyết định:** Lưu key, fingerprint và kết quả trong PostgreSQL theo principal + operation + key; retry cùng payload dùng lại kết quả.
 - **Phạm vi:** lưu request fingerprint và kết quả bền theo principal + operation + key; quy định thời hạn record và response khi thao tác đang xử lý. Triển khai endpoint tạo/tra cứu kết quả theo key có xác thực, role CUSTOMER, CSRF và phạm vi owner từ principal; không công khai read/cancel reservation tổng quát trước ADV-012.

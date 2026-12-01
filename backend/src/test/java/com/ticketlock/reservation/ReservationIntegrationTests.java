@@ -8,6 +8,13 @@ import com.ticketlock.event.service.EventService;
 import com.ticketlock.event.service.SeatLayoutService;
 import com.ticketlock.inventory.repository.ShowSeatRepository;
 import com.ticketlock.reservation.service.ReservationService;
+import com.ticketlock.reservation.service.ReservationRequestService;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.http.MediaType;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import com.ticketlock.reservation.service.ReservationLifecycleService;
 import com.ticketlock.reservation.service.ReservationLifecycleService.Result;
 import java.time.Clock;
@@ -26,6 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest
+@AutoConfigureMockMvc
 class ReservationIntegrationTests {
     @Autowired EventRepository events;
     @Autowired ShowRepository shows;
@@ -33,6 +41,8 @@ class ReservationIntegrationTests {
     @Autowired EventService eventService;
     @Autowired ShowSeatRepository seats;
     @Autowired ReservationService reservations;
+    @Autowired ReservationRequestService requests;
+    @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate transactions;
     @Autowired PlatformTransactionManager transactionManager;
@@ -57,6 +67,7 @@ class ReservationIntegrationTests {
     private void clean(Fixture f) {
         transactions.executeWithoutResult(s -> {
             jdbc.update("UPDATE show_seats SET status='AVAILABLE', reservation_id=NULL, hold_expires_at=NULL WHERE show_id=?", f.show());
+            jdbc.update("DELETE FROM reservation_requests WHERE reservation_id IN (SELECT id FROM reservations WHERE show_id=?)", f.show());
             jdbc.update("DELETE FROM reservation_seats WHERE show_id=?", f.show());
             jdbc.update("DELETE FROM reservations WHERE show_id=?", f.show());
             jdbc.update("DELETE FROM show_seats WHERE show_id=?", f.show());
@@ -251,6 +262,104 @@ class ReservationIntegrationTests {
             assertTrue((c == Result.APPLIED && e == Result.STALE) || (c == Result.STALE && e == Result.APPLIED));
             assertEquals(c == Result.APPLIED ? "CONFIRMED" : "EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
         } finally { pool.shutdownNow(); clean(f); }
+    }
+
+    @Test void idempotentReplayAndLookupPersistOriginalResult() {
+        Fixture f = fixture();
+        try {
+            UUID owner = UUID.randomUUID();
+            String key = UUID.randomUUID().toString();
+            var first = requests.create(owner, key, f.show(), f.seats(), "trace-one");
+            var reversed = new java.util.ArrayList<>(f.seats()); java.util.Collections.reverse(reversed);
+            var replay = requests.create(owner, key, f.show(), reversed, "trace-two");
+            assertEquals(first.reservation(), replay.reservation());
+            assertEquals(first.reservation(), requests.lookup(owner, key).reservation());
+            assertEquals(404, requests.lookup(UUID.randomUUID(), key).httpStatus());
+            assertEquals("IDEMPOTENCY_KEY_REUSED", requests.create(owner, key, f.show(), List.of(f.seats().get(0)), "trace").error().code());
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+        } finally { clean(f); }
+    }
+
+    @Test void idempotencyKeepsFinalBusinessFailure() {
+        Fixture f = fixture();
+        try {
+            UUID owner = UUID.randomUUID(); String key = UUID.randomUUID().toString();
+            var original = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            var failed = requests.create(owner, key, f.show(), f.seats(), "first-trace");
+            assertEquals(409, failed.httpStatus());
+            assertEquals(Result.APPLIED, lifecycleAt(original.createdAt()).release(original.id(), original.version()));
+            assertEquals(failed.error(), requests.create(owner, key, f.show(), f.seats(), "new-trace").error());
+            assertEquals(failed.error(), requests.lookup(owner, key).error());
+            jdbc.update("DELETE FROM reservation_requests WHERE owner_id=?", owner);
+        } finally { clean(f); }
+    }
+
+    @Test void idempotencyRollsBackWithCommitFailure() {
+        Fixture f = fixture(); UUID owner = UUID.randomUUID(); String key = UUID.randomUUID().toString();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String function = "test_req_fail_" + suffix, trigger = "test_req_trigger_" + suffix;
+        try {
+            jdbc.execute("CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                    + "IF NEW.owner_id = '" + owner + "'::uuid THEN RAISE EXCEPTION 'test commit failure'; END IF; RETURN NEW; END $$");
+            jdbc.execute("CREATE CONSTRAINT TRIGGER " + trigger + " AFTER INSERT ON reservation_requests DEFERRABLE INITIALLY DEFERRED "
+                    + "FOR EACH ROW EXECUTE FUNCTION " + function + "()");
+            assertThrows(org.springframework.orm.jpa.JpaSystemException.class,
+                    () -> requests.create(owner, key, f.show(), f.seats(), "trace"));
+            assertEquals(404, requests.lookup(owner, key).httpStatus());
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + trigger + " ON reservation_requests");
+            jdbc.execute("DROP FUNCTION IF EXISTS " + function + "()"); clean(f);
+        }
+    }
+
+    @Test void concurrentSameKeyReportsPendingThenReplaysCommittedResult() throws Exception {
+        Fixture f = fixture(); ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch showLocked = new CountDownLatch(1), unlock = new CountDownLatch(1);
+        try {
+            UUID owner = UUID.randomUUID(); String key = UUID.randomUUID().toString();
+            var blocker = pool.submit(() -> transactions.executeWithoutResult(s -> {
+                jdbc.queryForObject("SELECT id FROM shows WHERE id=? FOR UPDATE", UUID.class, f.show());
+                showLocked.countDown(); try { if (!unlock.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("timeout"); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+            }));
+            assertTrue(showLocked.await(5, TimeUnit.SECONDS));
+            var first = pool.submit(() -> requests.create(owner, key, f.show(), f.seats(), "trace"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            int waiting = 0;
+            while (System.nanoTime() < deadline) {
+                waiting = jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT status FROM shows WHERE id = %'", Integer.class);
+                if (waiting > 0) break;
+                Thread.sleep(10);
+            }
+            assertTrue(waiting > 0, "create request did not reach the locked show");
+            assertEquals("PENDING", requests.lookup(owner, key).status());
+            assertEquals("PENDING", requests.create(owner, key, f.show(), f.seats(), "trace").status());
+            unlock.countDown(); blocker.get(10, TimeUnit.SECONDS);
+            var completed = first.get(10, TimeUnit.SECONDS);
+            assertEquals(completed.reservation(), requests.lookup(owner, key).reservation());
+            assertEquals(completed.reservation(), requests.create(owner, key, f.show(), f.seats(), "trace").reservation());
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+        } finally { unlock.countDown(); pool.shutdownNow(); clean(f); }
+    }
+
+    @Test void reservationEndpointsEnforceCustomerCsrfOwnerAndStrictBody() throws Exception {
+        Fixture f = fixture();
+        try {
+            var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            assertNotNull(csrfCookie);
+            String a = UUID.randomUUID().toString(), b = UUID.randomUUID().toString(), key = UUID.randomUUID().toString();
+            String body = "{\"showId\":\"" + f.show() + "\",\"showSeatIds\":[\"" + f.seats().get(0) + "\"]}";
+            mvc.perform(post("/api/v1/reservations").cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+            mvc.perform(post("/api/v1/reservations").with(user(a).roles("ADMIN")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            mvc.perform(post("/api/v1/reservations").with(user(a).roles("CUSTOMER")).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            mvc.perform(post("/api/v1/reservations").with(user(a).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body.replace("}", ",\"ownerId\":\"" + b + "\"}"))).andExpect(status().isBadRequest());
+            mvc.perform(post("/api/v1/reservations").with(user(a).roles("CUSTOMER")).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("HELD"));
+            mvc.perform(get("/api/v1/reservation-requests").with(user(b).roles("CUSTOMER")).header("Idempotency-Key", key)).andExpect(status().isNotFound());
+            mvc.perform(get("/api/v1/reservation-requests").with(user(a).roles("CUSTOMER")).header("Idempotency-Key", key)).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
+            assertEquals(UUID.fromString(a), jdbc.queryForObject("SELECT owner_id FROM reservations WHERE show_id=?", UUID.class, f.show()));
+        } finally { clean(f); }
     }
 
     @Test void concurrentHoldsHaveOneWinner() throws Exception {
