@@ -207,7 +207,7 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-010 — Expire, release và confirm có điều kiện
 
-**Trạng thái: REVIEW** — [triển khai và kiểm thử](sprint-03/ADV_010_LIFECYCLE.md) ngày 28/11/2026.
+**Trạng thái: DONE** — [triển khai và kiểm thử](sprint-03/ADV_010_LIFECYCLE.md) ngày 28/11/2026; đóng theo yêu cầu người dùng ngày 01/12/2026.
 
 - **P0 · L · Phụ thuộc:** ADV-009.
 - **Quyết định:** Dùng deadline theo server và conditional update theo reservation/version; worker chỉ dọn dẹp, không quyết định tính hợp lệ của hold.
@@ -219,7 +219,7 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-011 — Idempotency cho tạo reservation
 
-**Trạng thái: REVIEW** — [triển khai và kiểm thử](sprint-03/ADV_011_IDEMPOTENCY.md) ngày 29/11/2026.
+**Trạng thái: DONE** — [triển khai và kiểm thử](sprint-03/ADV_011_IDEMPOTENCY.md) ngày 29/11/2026; đóng theo yêu cầu người dùng ngày 01/12/2026.
 
 - **P0 · M · Phụ thuộc:** ADV-009, ADV-003.
 - **Quyết định:** Lưu key, fingerprint và kết quả trong PostgreSQL theo principal + operation + key; retry cùng payload dùng lại kết quả.
@@ -229,6 +229,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
   truy vấn/retry kết quả, không tự đổi key rồi đặt thêm.
 
 ### ADV-012 — Ownership reservation và bộ kiểm thử tranh chấp
+
+**Trạng thái: DONE** — [review và kiểm thử](sprint-03/ADV_012_OWNERSHIP.md) ngày 01/12/2026 theo yêu cầu người dùng.
 
 - **P0 · M · Phụ thuộc:** ADV-010, ADV-011, ADV-004.
 - **Quyết định:** Áp dụng ownership cho customer ở service; ADMIN không mặc nhiên vượt ownership; dùng PostgreSQL thật cho bài test race.
@@ -241,6 +243,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 ## Sprint 4 — Booking và recovery baseline
 
 ### ADV-013 — Booking gắn reservation và API tra cứu
+
+**Trạng thái: DONE** — [triển khai và kiểm thử](sprint-04/ADV_013_BOOKING.md) ngày 02/12/2026.
 
 - **P0 · M · Phụ thuộc:** ADV-010, ADV-011, ADV-012.
 - **Quyết định:** Tạo tối đa một booking logic cho mỗi reservation, lấy owner và giá từ server; booking chưa hàm ý đã thanh toán.
@@ -631,7 +635,7 @@ Redis session vẫn là mặc định cho portal trong mọi phương án mở r
 
 ## 6. Ticket nên bắt đầu ngay
 
-Tiến trình hiện tại: ADV-001–007 và ADV-009 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009 được thực hiện và đóng theo yêu cầu người dùng khi ADV-008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
+Tiến trình hiện tại: ADV-001–007 và ADV-009–012 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009 được thực hiện và đóng theo yêu cầu người dùng khi ADV-008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
 
 Mẫu issue để sao chép:
 

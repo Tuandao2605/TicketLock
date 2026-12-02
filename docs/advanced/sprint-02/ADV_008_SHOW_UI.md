@@ -14,3 +14,5 @@
 - `npm test` kiểm tra chọn/bỏ chọn bằng showSeatId, từ chối HELD/SOLD, giới hạn sáu ghế, fetch cùng session và phản hồi 401/403/503. Test React với jsdom và fixture kiểm tra chọn/switch show, trạng thái ghế, phản hồi trễ không ghi đè show mới, empty/403 và cảnh báo chưa giữ chỗ.
 - `npm run build` thành công. Workflow CI đã được cập nhật chạy test frontend trước build; chưa có lượt chạy GitHub Actions cho thay đổi này.
 - Chưa kiểm tra trực quan trên trình duyệt desktop/mobile với backend thật hoặc fixture vì browser surface không khả dụng. Test jsdom không thay thế review trực quan; cần kiểm tra để đóng ticket.
+
+- Ngày 01/12/2026 chạy lại `npm test` và `npm run build`: thành công. Browser surface vẫn không khả dụng nên chưa thể xác nhận trực quan desktop/mobile; giữ REVIEW.

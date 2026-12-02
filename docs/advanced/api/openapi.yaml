@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: |
     Event/Show API và API cấu hình layout/giá đã được triển khai ở ADV-007.
-    Tạo và tra cứu kết quả reservation đã triển khai; đọc/hủy reservation và Booking vẫn là dự kiến.
+    Tạo, đọc, hủy và tra cứu reservation và tạo, tra cứu booking đã triển khai.
     Browser dùng session cookie hiện có; request thay đổi dùng CSRF. Bearer JWT chưa
     được hỗ trợ cho các endpoint dự kiến này. Thời gian UTC (RFC 3339, kết thúc Z),
     ID UUID. Xem contract.md để biết quyền, retry, giá và phạm vi.
@@ -297,10 +297,13 @@ paths:
     delete:
       tags: [Reservations]
       summary: Hủy hold của mình — CUSTOMER
-      description: Hủy lại hold đã hủy trả 204; không giải phóng hold mới của ghế.
+      description: Gửi version từ GET trong header X-Reservation-Version. Hủy lại hold đã hủy trả 204; không giải phóng hold mới của ghế.
       security: [{ sessionCookie: [] }]
-      parameters: [{ $ref: '#/components/parameters/Csrf' }]
+      parameters:
+        - { $ref: '#/components/parameters/Csrf' }
+        - { name: X-Reservation-Version, in: header, required: true, schema: { type: integer, format: int64, minimum: 0 }, description: Version nhận từ GET reservation. }
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '204': { description: Đã hủy hoặc đã được hủy trước đó }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -326,7 +329,7 @@ paths:
     post:
       tags: [Bookings]
       summary: Tạo booking từ reservation của mình — CUSTOMER
-      description: Một reservation có tối đa một booking logic; chưa hàm ý thanh toán hay phát vé.
+      description: Một reservation có tối đa một booking; key khác cho reservation đã có booking trả 409. Ghế vẫn HELD đến deadline; chưa thanh toán hay phát vé.
       security: [{ sessionCookie: [] }]
       parameters: [{ $ref: '#/components/parameters/Csrf' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
@@ -517,6 +520,7 @@ components:
         showId: { type: string, format: uuid }
         status: { type: string, enum: [HELD, CANCELLED, EXPIRED, CONFIRMED] }
         expiresAt: { type: string, format: date-time }
+        version: { type: integer, format: int64, minimum: 0, description: Có trong response đọc reservation; dùng khi hủy. }
         seats: { type: array, items: { $ref: '#/components/schemas/ReservedSeat' } }
         total: { $ref: '#/components/schemas/Money' }
     CreateBooking:
@@ -531,7 +535,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         reservationId: { type: string, format: uuid }
-        status: { type: string, enum: [PENDING, CANCELLED, EXPIRED] }
+        status: { type: string, enum: [PENDING, CANCELLED, EXPIRED], description: Trạng thái hiện tại theo reservation và deadline server; replay trả kết quả tạo ban đầu. }
         expiresAt: { type: string, format: date-time }
         total: { $ref: '#/components/schemas/Money' }
     ReservationRequestResult:

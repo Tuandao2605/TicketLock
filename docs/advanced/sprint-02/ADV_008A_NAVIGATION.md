@@ -14,3 +14,5 @@
 - `npm run build` thành công. Vite và Nginx test trả 200 HTML cho deep-link `/events` và `/profile`. Nginx test dùng container riêng và đã dừng, không thao tác database thật.
 - Browser surface không khả dụng, nên chưa thể kiểm tra trực quan desktop/mobile, keyboard interaction thật hoặc hoàn chỉnh end-to-end trong trình duyệt. Test DOM và HTTP không thay thế các kiểm tra này. Chưa có lượt chạy GitHub Actions của thay đổi mới.
 - Sau khi kiểm tra browser, review và đóng ADV-008 trước; tiếp theo mới đóng ADV-008A theo thứ tự. Không bắt đầu ADV-009 cho tới khi hai ticket DONE.
+
+- Ngày 01/12/2026 chạy lại `npm test`, `npm run build` và kiểm tra Vite deep-link `/events`, `/profile`: thành công (HTTP 200). Không có browser surface để kiểm tra trực quan và bàn phím thực; giữ REVIEW.
