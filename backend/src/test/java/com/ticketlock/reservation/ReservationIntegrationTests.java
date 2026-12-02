@@ -48,6 +48,9 @@ class ReservationIntegrationTests {
     @Autowired ReservationService reservations;
     @Autowired ReservationWriteRepository reservationWrites;
     @Autowired ReservationRequestService requests;
+    @Autowired com.ticketlock.booking.service.BookingService bookings;
+    @Autowired com.ticketlock.booking.repository.BookingRepository bookingRepository;
+    @Autowired com.ticketlock.booking.repository.BookingRequestRepository bookingRequestRepository;
     @Autowired OwnedReservationService owned;
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
@@ -74,6 +77,8 @@ class ReservationIntegrationTests {
     private void clean(Fixture f) {
         transactions.executeWithoutResult(s -> {
             jdbc.update("UPDATE show_seats SET status='AVAILABLE', reservation_id=NULL, hold_expires_at=NULL WHERE show_id=?", f.show());
+            jdbc.update("DELETE FROM booking_requests WHERE booking_id IN (SELECT b.id FROM bookings b JOIN reservations r ON r.id=b.reservation_id WHERE r.show_id=?)", f.show());
+            jdbc.update("DELETE FROM bookings WHERE reservation_id IN (SELECT id FROM reservations WHERE show_id=?)", f.show());
             jdbc.update("DELETE FROM reservation_requests WHERE reservation_id IN (SELECT id FROM reservations WHERE show_id=?)", f.show());
             jdbc.update("DELETE FROM reservation_seats WHERE show_id=?", f.show());
             jdbc.update("DELETE FROM reservations WHERE show_id=?", f.show());
@@ -456,5 +461,82 @@ class ReservationIntegrationTests {
             assertNotEquals(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS));
             assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
         } finally { pool.shutdownNow(); clean(f); }
+    }
+
+    @Test void bookingIdempotencyOwnershipAndLifecycle() throws Exception {
+        Fixture f = fixture();
+        UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+        try {
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            var first = bookings.create(owner, "booking-key", hold.id(), "trace");
+            assertEquals(201, first.httpStatus());
+            assertEquals("PENDING", first.booking().status());
+            assertEquals(200, first.booking().total().amount());
+            assertEquals(first.booking(), bookings.create(owner, "booking-key", hold.id(), "trace2").booking());
+            assertEquals("BOOKING_EXISTS", bookings.create(owner, "other-key", hold.id(), "trace").error().code());
+            assertEquals("IDEMPOTENCY_KEY_REUSED", bookings.create(owner, "booking-key", UUID.randomUUID(), "trace").error().code());
+            assertEquals(first.booking(), bookings.lookup(owner, "booking-key").booking());
+            mvc.perform(get("/api/v1/booking-requests").with(user(other.toString()).roles("CUSTOMER")).header("Idempotency-Key", "booking-key")).andExpect(status().isNotFound());
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, hold.id()));
+            String path = "/api/v1/bookings/" + first.booking().id();
+            mvc.perform(get(path).with(user(other.toString()).roles("CUSTOMER"))).andExpect(status().isForbidden());
+            mvc.perform(get(path).with(user(owner.toString()).roles("ADMIN"))).andExpect(status().isForbidden());
+            mvc.perform(get(path).with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PENDING"));
+            mvc.perform(get("/api/v1/bookings").with(user(other.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0));
+            assertEquals(Result.APPLIED, lifecycleAt(hold.createdAt()).release(hold.id(), 0));
+            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            assertEquals("CANCELLED", bookings.get(owner, first.booking().id()).status());
+            assertEquals("PENDING", bookings.lookup(owner, "booking-key").booking().status());
+        } finally { SecurityContextHolder.clearContext(); clean(f); }
+    }
+    @Test void bookingDeadlineAndConcurrentDifferentKeys() throws Exception {
+        Fixture f = fixture(); UUID owner = UUID.randomUUID();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            CountDownLatch start = new CountDownLatch(1);
+            java.util.function.Function<String, com.ticketlock.booking.dto.BookingOutcome> attempt = key -> {
+                SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+                try { start.await(); return bookings.create(owner, key, hold.id(), "trace"); }
+                catch (InterruptedException e) { throw new RuntimeException(e); }
+                finally { SecurityContextHolder.clearContext(); }
+            };
+            var a = pool.submit(() -> attempt.apply("race-a")); var b = pool.submit(() -> attempt.apply("race-b")); start.countDown();
+            var first = a.get(10, TimeUnit.SECONDS); var second = b.get(10, TimeUnit.SECONDS);
+            assertEquals(java.util.Set.of(201,409), java.util.Set.of(first.httpStatus(),second.httpStatus()));
+            var winner = first.booking() != null ? first.booking() : second.booking();
+            var deadlineService = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, reservationWrites, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
+            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            assertEquals("EXPIRED", deadlineService.get(owner, winner.id()).status());
+            assertEquals("HELD", reservationWrites.lockReservation(hold.id()).orElseThrow().status());
+        } finally { SecurityContextHolder.clearContext(); pool.shutdownNow(); clean(f); }
+    }
+
+    @Test void bookingHttpChecksCsrfInputAndOwner() throws Exception {
+        Fixture f = fixture(); UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+        try {
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            var cookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            String body = "{\"reservationId\":\"" + hold.id() + "\"}";
+            mvc.perform(post("/api/v1/bookings").with(user(owner.toString()).roles("CUSTOMER")).header("Idempotency-Key", "api-key").contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            mvc.perform(post("/api/v1/bookings").with(user(owner.toString()).roles("CUSTOMER")).cookie(cookie).header("X-XSRF-TOKEN", cookie.getValue()).header("Idempotency-Key", "api-key").contentType(MediaType.APPLICATION_JSON).content(body.replace("}", ",\"total\":1}"))).andExpect(status().isBadRequest());
+            mvc.perform(post("/api/v1/bookings").with(user(other.toString()).roles("CUSTOMER")).cookie(cookie).header("X-XSRF-TOKEN", cookie.getValue()).header("Idempotency-Key", "other").contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            mvc.perform(post("/api/v1/bookings").with(user(owner.toString()).roles("CUSTOMER")).cookie(cookie).header("X-XSRF-TOKEN", cookie.getValue()).header("Idempotency-Key", "api-key").contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("PENDING"));
+            mvc.perform(get("/api/v1/booking-requests").with(user(owner.toString()).roles("CUSTOMER")).header("Idempotency-Key", "api-key")).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
+            mvc.perform(get("/api/v1/bookings").with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1));
+            mvc.perform(post("/api/auth/logout").with(user(owner.toString()).roles("CUSTOMER")).cookie(cookie).header("X-XSRF-TOKEN", cookie.getValue())).andExpect(status().isNoContent());
+            mvc.perform(get("/api/v1/bookings").with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1));
+        } finally { clean(f); }
+    }
+    @Test void cannotCreateBookingAtDeadline() {
+        Fixture f = fixture(); UUID owner = UUID.randomUUID();
+        try {
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            var service = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, reservationWrites, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
+            assertEquals("RESERVATION_UNAVAILABLE", service.create(owner, "deadline", hold.id(), "trace").error().code());
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM bookings WHERE reservation_id=?", Integer.class, hold.id()));
+        } finally { SecurityContextHolder.clearContext(); clean(f); }
     }
 }
