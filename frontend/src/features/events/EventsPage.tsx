@@ -1,6 +1,7 @@
 import React from 'react';
 import EventExplorer from './EventExplorer';
-import SiteHeader, { useSession } from './SiteHeader';
+import SiteHeader from '../../shared/components/SiteHeader';
+import { useSession } from '../../shared/hooks/useSession';
 
 export default function EventsPage() {
   const session = useSession();
@@ -11,7 +12,7 @@ export default function EventsPage() {
         <h1>Khám phá <em>sự kiện</em></h1>
         <p>Chọn một sự kiện và suất diễn để khám phá sơ đồ ghế.</p>
       </div>
-      <EventExplorer />
+      <EventExplorer session={session} />
     </main>
   </div>;
 }

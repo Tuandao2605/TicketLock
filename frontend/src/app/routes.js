@@ -1,4 +1,4 @@
-const pages = new Set(['/', '/events', '/profile', '/login', '/register']);
+const pages = new Set(['/', '/events', '/bookings', '/profile', '/login', '/register']);
 
 export function resolvePage(pathname) {
   const normalized = pathname.replace(/\/+$/, '') || '/';

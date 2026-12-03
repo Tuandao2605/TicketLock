@@ -1,4 +1,4 @@
-import { readJson } from './api.js';
+import { readJson } from '../../shared/api/api.js';
 
 export async function getJson(path, signal) {
   const response = await fetch(path, { credentials: 'same-origin', headers: { Accept: 'application/json' }, cache: 'no-store', signal });

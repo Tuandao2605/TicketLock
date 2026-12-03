@@ -1,7 +1,8 @@
 import React from 'react';
-import SiteHeader, { useSession } from './SiteHeader';
+import SiteHeader from '../../shared/components/SiteHeader';
+import { useSession } from '../../shared/hooks/useSession';
 
-const Icon = ({ name }) => {
+const Icon = ({ name }: { name: 'compass' | 'ticket' | 'calendar' | 'user' | 'arrow' | 'spark' }) => {
   const paths = {
     compass: <><circle cx="12" cy="12" r="9"/><path d="m15.8 8.2-2.1 5.5-5.5 2.1 2.1-5.5z"/></>,
     ticket: <><path d="M4 7h16v3a2 2 0 0 0 0 4v3H4v-3a2 2 0 0 0 0-4z"/><path d="M12 7v2m0 3v1m0 3v1"/></>,

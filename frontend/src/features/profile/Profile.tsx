@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { getCsrf, readJson } from './api';
-import SiteHeader from './SiteHeader';
+import { getCsrf, readJson } from '../../shared/api/api';
+import SiteHeader from '../../shared/components/SiteHeader';
 
 export default function Profile() {
-  const [state, setState] = useState({ status: 'loading' });
+  const [state, setState] = useState<{ status: 'loading' | 'guest' | 'forbidden' } | { status: 'ready'; user: { id: string; email: string; role: string; createdAt: string } } | { status: 'error'; message: string }>({ status: 'loading' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -34,11 +34,11 @@ export default function Profile() {
     }
   }
 
-  const user = state.user;
+  const user = state.status === 'ready' ? state.user : undefined;
   const createdAt = user?.createdAt ? new Date(user.createdAt) : null;
   const date = createdAt && !Number.isNaN(createdAt.getTime()) ? new Intl.DateTimeFormat('vi-VN', { dateStyle: 'long' }).format(createdAt) : '—';
   return <div className="profile-shell events-shell">
-    <SiteHeader current="profile" layout="sidebar" session={state.status === 'ready' ? { status: 'signed-in', user: { username: user.email } } : { status: state.status }} />
+    <SiteHeader current="profile" layout="sidebar" session={state.status === 'ready' ? { status: 'signed-in', user: { username: state.user.email } } : { status: state.status }} />
     <main className="profile-main">
       <p className="profile-eyebrow">TÀI KHOẢN CỦA BẠN <span>✦</span></p>
       <h1>Hồ sơ cá nhân</h1>
@@ -47,7 +47,7 @@ export default function Profile() {
       {state.status === 'guest' && <div className="profile-message"><h2>Bạn chưa đăng nhập</h2><p>Đăng nhập để xem thông tin tài khoản của bạn.</p><a className="dash-button primary" href="/login">Đăng nhập →</a></div>}
       {state.status === 'forbidden' && <div className="profile-message"><p className="error" role="alert">Bạn không có quyền xem tài khoản này.</p></div>}
       {state.status === 'error' && <div className="profile-message"><p className="error" role="alert">{state.message}</p><button type="button" onClick={() => window.location.reload()}>Thử lại</button></div>}
-      {state.status === 'ready' && <section className="profile-card" aria-label="Thông tin tài khoản">
+      {state.status === 'ready' && user && <section className="profile-card" aria-label="Thông tin tài khoản">
         <div className="profile-identity"><div className="profile-avatar" aria-hidden="true">{user.email?.charAt(0).toUpperCase() || '✦'}</div><div><span className="profile-label">TÀI KHOẢN ORBIT TICKETS</span><h2>{user.email}</h2><span className="profile-role">{user.role === 'ADMIN' ? 'Quản trị viên' : user.role === 'CUSTOMER' ? 'Khách hàng' : user.role}</span></div></div>
         <dl className="profile-details"><div><dt>Email</dt><dd>{user.email}</dd></div><div><dt>Vai trò</dt><dd>{user.role === 'ADMIN' ? 'Quản trị viên' : user.role === 'CUSTOMER' ? 'Khách hàng' : user.role}</dd></div><div><dt>Ngày tham gia</dt><dd>{date}</dd></div><div><dt>Mã tài khoản</dt><dd className="profile-id">{user.id}</dd></div></dl>
         <div className="profile-actions"><a className="profile-home" href="/">← Về trang chủ</a><button className="profile-logout" type="button" onClick={logout} disabled={busy}>{busy ? 'Đang đăng xuất…' : 'Đăng xuất'}</button></div>

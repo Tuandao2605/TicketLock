@@ -255,6 +255,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-014 — UI giữ ghế, countdown và hủy hold
 
+**Trạng thái: DONE** — [triển khai và kiểm thử](sprint-04/ADV_014_HOLD_UI.md) ngày 03/12/2026.
+
 - **P1 · M · Phụ thuộc:** ADV-008, ADV-013.
 - **Quyết định:** Dùng deadline server cho countdown và truy vấn lại sau reload; giữ nguyên idempotency key khi retry cùng ý định.
 - **Phạm vi:** thao tác hold, hiển thị deadline từ server, xung đột ghế, trang booking;
