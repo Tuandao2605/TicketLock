@@ -10,9 +10,6 @@ import com.ticketlock.inventory.repository.ShowSeatRepository;
 import com.ticketlock.reservation.service.ReservationService;
 import com.ticketlock.reservation.repository.ReservationWriteRepository;
 import com.ticketlock.reservation.service.OwnedReservationService;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import com.ticketlock.reservation.service.ReservationRequestService;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.web.servlet.MockMvc;
@@ -21,6 +18,9 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import com.ticketlock.reservation.service.ReservationLifecycleService;
+import com.ticketlock.reservation.service.ReservationRecoveryState;
+import com.ticketlock.reservation.service.ReservationRecoveryRunner;
+import com.ticketlock.reservation.api.ReservationBookingAccess;
 import com.ticketlock.reservation.service.ReservationLifecycleService.Result;
 import java.time.Clock;
 import java.time.ZoneOffset;
@@ -48,6 +48,9 @@ class ReservationIntegrationTests {
     @Autowired ReservationService reservations;
     @Autowired ReservationWriteRepository reservationWrites;
     @Autowired ReservationRequestService requests;
+    @Autowired ReservationRecoveryState recoveryState;
+    @Autowired ReservationRecoveryRunner recoveryRunner;
+    @Autowired ReservationBookingAccess bookingReservationAccess;
     @Autowired com.ticketlock.booking.service.BookingService bookings;
     @Autowired com.ticketlock.booking.repository.BookingRepository bookingRepository;
     @Autowired com.ticketlock.booking.repository.BookingRequestRepository bookingRequestRepository;
@@ -58,7 +61,7 @@ class ReservationIntegrationTests {
     @Autowired PlatformTransactionManager transactionManager;
 
     private ReservationLifecycleService lifecycleAt(Instant instant) {
-        return new ReservationLifecycleService(reservationWrites, Clock.fixed(instant, ZoneOffset.UTC), transactionManager, 100);
+        return new ReservationLifecycleService(reservationWrites, Clock.fixed(instant, ZoneOffset.UTC), transactionManager, 100, recoveryState);
     }
 
     private record Fixture(UUID event, UUID show, List<UUID> seats) { }
@@ -105,6 +108,69 @@ class ReservationIntegrationTests {
             assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD' AND version=?", Integer.class, hold.id(), seatVersion + 1));
         } finally { clean(f); }
     }
+
+    @Test void recoveryReadsCommittedHoldsAndExpiresDueRowsBeforeOpeningCommands() {
+        Fixture f = fixture();
+        try {
+            UUID owner = UUID.randomUUID();
+            var persisted = reservations.hold(f.show(), owner, List.of(f.seats().get(0)));
+            jdbc.update("UPDATE reservations SET created_at=?, expires_at=? WHERE id=?",
+                    java.sql.Timestamp.from(Instant.now().minusSeconds(601)),
+                    java.sql.Timestamp.from(Instant.now().minusSeconds(1)), persisted.id());
+            jdbc.update("UPDATE show_seats SET hold_expires_at=? WHERE reservation_id=?", java.sql.Timestamp.from(Instant.now().minusSeconds(1)), persisted.id());
+
+            recoveryState.beginRecovery();
+            assertThrows(ReservationRecoveryState.RecoveryInProgressException.class,
+                    () -> reservations.hold(f.show(), UUID.randomUUID(), List.of(f.seats().get(1))));
+            recoveryRunner.recover();
+
+            assertTrue(recoveryState.isReady());
+            assertEquals("EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, persisted.id()));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+            var next = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, next.id()));
+        } finally { clean(f); }
+    }
+
+    @Test void commitFailureRollsBackAndLostResponseAfterCommitReplaysSameHold() {
+        Fixture f = fixture();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String function = "test_crash_req_fail_" + suffix, trigger = "test_crash_req_trigger_" + suffix;
+        try {
+            UUID owner = UUID.randomUUID();
+            String beforeKey = "crash-before-" + UUID.randomUUID();
+            jdbc.execute("CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                    + "IF NEW.owner_id = '" + owner + "'::uuid THEN RAISE EXCEPTION 'injected pre-commit failure'; END IF; RETURN NEW; END $$");
+            jdbc.execute("CREATE CONSTRAINT TRIGGER " + trigger + " AFTER INSERT ON reservation_requests DEFERRABLE INITIALLY DEFERRED "
+                    + "FOR EACH ROW EXECUTE FUNCTION " + function + "()");
+            assertThrows(org.springframework.orm.jpa.JpaSystemException.class,
+                    () -> requests.create(owner, beforeKey, f.show(), f.seats(), "before"));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM reservation_requests WHERE owner_id=?", Integer.class, owner));
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+            jdbc.execute("DROP TRIGGER " + trigger + " ON reservation_requests");
+            jdbc.execute("DROP FUNCTION " + function + "()");
+
+            String afterKey = "crash-after-" + UUID.randomUUID();
+            assertThrows(SimulatedCrash.class, () -> {
+                var committed = requests.create(owner, afterKey, f.show(), f.seats(), "after");
+                assertEquals("COMPLETED", committed.status());
+                throw new SimulatedCrash(); // model a process loss before the HTTP response is delivered
+            });
+            UUID committedId = jdbc.queryForObject("SELECT reservation_id FROM reservation_requests WHERE owner_id=?", UUID.class, owner);
+            assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE reservation_id=? AND status='HELD'", Integer.class, committedId));
+            var replay = requests.create(owner, afterKey, f.show(), f.seats(), "retry");
+            assertEquals("COMPLETED", replay.status());
+            assertEquals(committedId, replay.reservation().id());
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + trigger + " ON reservation_requests");
+            jdbc.execute("DROP FUNCTION IF EXISTS " + function + "()");
+            clean(f);
+        }
+    }
+
+    private static final class SimulatedCrash extends RuntimeException { }
     @Test void holdsSixSeatsInOneGroup() {
         Fixture f = fixture(List.of("A1", "A2", "A3", "A4", "A5", "A6"));
         try {
@@ -405,13 +471,10 @@ class ReservationIntegrationTests {
         try {
             UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
             var hold = reservations.hold(f.show(), owner, f.seats());
-            SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(other.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
-            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.get(hold.id()));
-            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.cancel(hold.id(), hold.version()));
-            SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
-            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.get(hold.id()));
-            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.cancel(hold.id(), hold.version()));
-        } finally { SecurityContextHolder.clearContext(); clean(f); }
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.get(other, hold.id()));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> owned.cancel(other, hold.id(), hold.version()));
+            assertEquals(hold.id(), owned.get(owner, hold.id()).id());
+        } finally { clean(f); }
     }
 
     @Test void manyRequestsForOneSeatProduceOneHold() throws Exception {
@@ -468,7 +531,6 @@ class ReservationIntegrationTests {
         UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
         try {
             var hold = reservations.hold(f.show(), owner, f.seats());
-            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
             var first = bookings.create(owner, "booking-key", hold.id(), "trace");
             assertEquals(201, first.httpStatus());
             assertEquals("PENDING", first.booking().status());
@@ -485,10 +547,9 @@ class ReservationIntegrationTests {
             mvc.perform(get(path).with(user(owner.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PENDING"));
             mvc.perform(get("/api/v1/bookings").with(user(other.toString()).roles("CUSTOMER"))).andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0));
             assertEquals(Result.APPLIED, lifecycleAt(hold.createdAt()).release(hold.id(), 0));
-            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
             assertEquals("CANCELLED", bookings.get(owner, first.booking().id()).status());
             assertEquals("PENDING", bookings.lookup(owner, "booking-key").booking().status());
-        } finally { SecurityContextHolder.clearContext(); clean(f); }
+        } finally { clean(f); }
     }
     @Test void bookingDeadlineAndConcurrentDifferentKeys() throws Exception {
         Fixture f = fixture(); UUID owner = UUID.randomUUID();
@@ -497,20 +558,17 @@ class ReservationIntegrationTests {
             var hold = reservations.hold(f.show(), owner, f.seats());
             CountDownLatch start = new CountDownLatch(1);
             java.util.function.Function<String, com.ticketlock.booking.dto.BookingOutcome> attempt = key -> {
-                SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
                 try { start.await(); return bookings.create(owner, key, hold.id(), "trace"); }
                 catch (InterruptedException e) { throw new RuntimeException(e); }
-                finally { SecurityContextHolder.clearContext(); }
             };
             var a = pool.submit(() -> attempt.apply("race-a")); var b = pool.submit(() -> attempt.apply("race-b")); start.countDown();
             var first = a.get(10, TimeUnit.SECONDS); var second = b.get(10, TimeUnit.SECONDS);
             assertEquals(java.util.Set.of(201,409), java.util.Set.of(first.httpStatus(),second.httpStatus()));
             var winner = first.booking() != null ? first.booking() : second.booking();
-            var deadlineService = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, reservationWrites, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
-            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+            var deadlineService = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, bookingReservationAccess, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
             assertEquals("EXPIRED", deadlineService.get(owner, winner.id()).status());
             assertEquals("HELD", reservationWrites.lockReservation(hold.id()).orElseThrow().status());
-        } finally { SecurityContextHolder.clearContext(); pool.shutdownNow(); clean(f); }
+        } finally { pool.shutdownNow(); clean(f); }
     }
 
     @Test void bookingHttpChecksCsrfInputAndOwner() throws Exception {
@@ -533,10 +591,9 @@ class ReservationIntegrationTests {
         Fixture f = fixture(); UUID owner = UUID.randomUUID();
         try {
             var hold = reservations.hold(f.show(), owner, f.seats());
-            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(owner.toString(), "", List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
-            var service = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, reservationWrites, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
+            var service = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, bookingReservationAccess, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
             assertEquals("RESERVATION_UNAVAILABLE", service.create(owner, "deadline", hold.id(), "trace").error().code());
             assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM bookings WHERE reservation_id=?", Integer.class, hold.id()));
-        } finally { SecurityContextHolder.clearContext(); clean(f); }
+        } finally { clean(f); }
     }
 }

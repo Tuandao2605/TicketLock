@@ -13,12 +13,12 @@ TicketLock hiện là một ứng dụng Spring Boot. PostgreSQL lưu tài kho�
 | `auth` | JSON session login/đăng ký/CSRF; JWT login, refresh rotation và logout khi bật `jwt` |
 | `user` | `User`, `Role`, repository, DTO/mapper, service và API hồ sơ `/api/users/me`, `/api/users/{userId}` |
 | `security` | SecurityFilterChain, user details, method security và Redis session registry |
-| Controller lab | `/hello`, `/public/hello`, `/me`, `/blocked`, `/lab/session`, `/lab/session/status`, role/method-security lab |
+| Controller lab | `/hello`, `/public/hello`, `/me`, `/blocked`, `/lab/session`, `/lab/session/status`, role/method-security lab chỉ còn trong test source; không đóng gói vào ứng dụng production |
 | PostgreSQL theo entity | `app_users`, `refresh_tokens`; schema thực tế và các bảng phụ/migration lịch sử cần kiểm kê riêng ở ADV-002 |
 | Redis | HTTP session và index principal; không chứa booking/reservation |
 | Frontend | React dùng session; app mobile chưa có, JWT API dùng profile `jwt` |
 
-`SecurityConfig` ở package gốc. Sau refactor, `AccessTokenService`, `RegistrationService` và `CustomUserDetailsService` gọi interface nội bộ `UserAccounts`; implementation thuộc User truy cập `UserRepository`. `RefreshToken` lưu UUID `userId` thay cho liên kết JPA đến entity User. `UserSecurity` truy cập repository để kiểm tra ownership User, không tự nó là vi phạm giữa hai module.
+`SecurityConfig` ở package gốc. `AccessTokenService`, `RegistrationService` và `CustomUserDetailsService` gọi interface nội bộ `UserAccounts`; implementation thuộc User truy cập `UserRepository`. `RefreshToken` lưu UUID `userId` thay cho liên kết JPA đến entity User. Controller lấy UUID từ `Authentication` và truyền rõ owner ID vào application service; User/Booking/OwnedReservation service không đọc `SecurityContextHolder`.
 
 ## Quyết định
 
@@ -33,8 +33,10 @@ flowchart LR
     Auth --> User
     Security --> Event[Event]
     Security --> Inventory[Inventory]
+    Security --> Reservation[Reservation]
     Security --> Booking[Booking]
-    Booking --> Inventory
+    Booking --> Reservation
+    Reservation --> Inventory
     Inventory --> Event
   end
   Auth --> PG[(PostgreSQL)]
@@ -54,8 +56,9 @@ Mũi tên giữa module thể hiện lời gọi qua interface được công b�
 | User | User, email, role, trạng thái, hồ sơ và password hash | Interface tra cứu danh tính và thông tin xác thực cần thiết cho Auth; không trả hash qua HTTP |
 | Auth | Xác thực, session, access/refresh token và vòng đời refresh family | Login, refresh, logout; gọi interface User để lấy thông tin tài khoản |
 | Event | Event, Show, layout Seat; quản lý publish | Kiểm tra show có thể đặt và lấy danh sách ghế trong layout |
-| Inventory | ShowSeat, trạng thái ghế theo show, reservation, deadline, version | Hold, đọc, release, confirm reservation |
-| Booking | Booking và liên kết reservation | Tạo, đọc booking theo owner; gọi Inventory qua interface |
+| Inventory | ShowSeat và trạng thái ghế theo show | Khóa/cập nhật ghế qua API nghiệp vụ được Reservation sử dụng |
+| Reservation | Reservation, deadline, version và idempotency của yêu cầu giữ ghế | Hold, đọc, release, confirm; công bố `ReservationBookingAccess` cho Booking |
+| Booking | Booking và liên kết reservation | Tạo, đọc booking theo owner; gọi `ReservationBookingAccess` trong transaction |
 | Payment (sau M1) | Payment operation và kết quả thanh toán | Charge, query, refund |
 | Ticket (sau M1) | Vé và check-in | Phát vé, tra cứu, check-in |
 
@@ -110,3 +113,10 @@ User công bố interface `UserAccounts`; Auth gọi interface này thay vì tru
 - Ba tình huống role/owner giả, tranh một ghế và lỗi một ghế trong nhóm đã được rà soát theo bảng trên. Những kết luận về hold là yêu cầu thiết kế; ADV-009 và ADV-012 vẫn phải chứng minh bằng kiểm thử.
 - Session dùng principal UUID trong `CustomUserDetailsService`; JWT `sub` dùng UUID; các phiên cũ dùng email cần cutover. API và chính sách xác nhận giá, phí còn là việc cụ thể của ADV-003, không chặn quyết định ranh giới module.
 - Đây là tự review tài liệu theo tiêu chí ticket, không thay thế review PR độc lập nếu dự án yêu cầu.
+
+### Cập nhật ranh giới module — 08/12/2026
+
+- Booking khóa show/reservation qua `ReservationBookingAccess`; chỉ implementation bên trong Reservation dùng `ReservationWriteRepository`. Interface yêu cầu transaction của Booking đang hoạt động để giữ thứ tự khóa và tính nguyên tử hiện tại.
+- API lỗi cho Event, Reservation và Booking được chuẩn hóa qua một `@RestControllerAdvice`; controller không tự lặp handler 400/404.
+- Controller phục vụ bài Mini và route lab đã chuyển sang `src/test/java`; `SecurityConfig` production không mở các route `/lab/**`, `/public/**`, `/api/admin/**` hoặc `/api/customer/**`.
+- Kiểm thử điểm lỗi ADV-015 dùng constraint PostgreSQL và mô phỏng mất phản hồi ở test; không còn fault injector trong source production.

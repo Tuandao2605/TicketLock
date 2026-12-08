@@ -1,5 +1,6 @@
 package com.ticketlock.reservation.controller;
 
+import com.ticketlock.api.dto.ApiError;
 import com.ticketlock.reservation.service.ReservationRequestService;
 import com.ticketlock.reservation.service.ReservationRequestService.Outcome;
 import jakarta.servlet.http.HttpServletRequest;
@@ -8,7 +9,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.http.ResponseEntity;
-import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -49,7 +49,7 @@ public class ReservationRequestController {
                     .body(Map.of("status", "PENDING", "traceId", trace(request)));
         if (result.status().equals("NOT_FOUND"))
             return ResponseEntity.status(404)
-                    .body(new ReservationRequestService.Error("NOT_FOUND", "Không tìm thấy yêu cầu.", trace(request)));
+                    .body(new ApiError("NOT_FOUND", "Không tìm thấy yêu cầu.", trace(request)));
         if (lookup)
             return ResponseEntity.ok(result.error() == null
                     ? Map.of("status", "COMPLETED", "reservation", result.reservation())
@@ -62,9 +62,4 @@ public class ReservationRequestController {
         return (String) request.getAttribute("ticketlock.traceId");
     }
 
-    @ExceptionHandler({ IllegalArgumentException.class, HttpMessageNotReadableException.class })
-    public ResponseEntity<?> invalid(Exception ex, HttpServletRequest request) {
-        return ResponseEntity.badRequest()
-                .body(new ReservationRequestService.Error("INVALID_REQUEST", "Dữ liệu không hợp lệ.", trace(request)));
-    }
 }

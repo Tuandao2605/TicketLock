@@ -10,14 +10,15 @@ UUID khó đoán không thay thế kiểm tra quyền sở hữu ở backend.
 ```text
 user/controller/UserController → user/service/UserService
                                        |
-                          @PreAuthorize gọi UserSecurity.isSelf()
+                          ownerId được Controller truyền tường minh
                                        |
                               UserRepository → UserMapper → UserResponse
 ```
 
-`@PreAuthorize("@userSecurity.isSelf(#userId, authentication)")` lấy UUID từ
-request và Authentication từ SecurityContext để đối chiếu với tài khoản DB.
-`@P("userId")` chỉ rõ tên tham số cho biểu thức. Password hash không có trong DTO.
+Đây là nội dung lab gốc. Trong code hiện hành, `UserController` lấy UUID từ
+`Authentication` rồi gọi `UserService.profile(ownerId, userId)`. Service so sánh
+hai UUID tường minh và không đọc `SecurityContextHolder`; password hash không có
+trong DTO. `UserSecurity` và `@PreAuthorize` trên service đã được gỡ.
 
 ## Thử bằng Postman
 
@@ -35,9 +36,10 @@ GET không cần CSRF token. Khi login/logout vẫn dùng CSRF và cookie như b
 
 ## Debug
 
-Đặt breakpoint trong `UserSecurity.isSelf()` và trong `UserService.profile()`.
-Khi A yêu cầu hồ sơ B: kiểm tra trả false, thân method service không chạy.
-Khi A yêu cầu hồ sơ A: kiểm tra trả true, service đọc dữ liệu rồi mapper tạo DTO.
+Đặt breakpoint trong `UserController.profile()` và `UserService.profile()`.
+Khi A yêu cầu hồ sơ B, Controller truyền owner ID của A và ID của B; service từ
+chối trước khi đọc UserRepository. Khi A yêu cầu hồ sơ A, service đọc dữ liệu rồi
+mapper tạo DTO.
 
 ## Tự trả lời
 

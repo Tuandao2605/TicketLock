@@ -21,20 +21,24 @@ public class ReservationService {
     private final Clock clock;
     private final int maxSeats;
     private final long holdSeconds;
+    private final ReservationRecoveryState recoveryState;
 
     public ReservationService(ReservationWriteRepository repository, PlatformTransactionManager manager, Clock clock,
             @Value("${ticketlock.reservation.max-seats:6}") int maxSeats,
-            @Value("${ticketlock.reservation.hold-seconds:600}") long holdSeconds) {
+            @Value("${ticketlock.reservation.hold-seconds:600}") long holdSeconds,
+            ReservationRecoveryState recoveryState) {
         if (maxSeats < 1 || maxSeats > 6 || holdSeconds < 1) throw new IllegalArgumentException("Invalid reservation configuration");
         this.repository = repository;
         this.clock = clock;
         this.maxSeats = maxSeats;
         this.holdSeconds = holdSeconds;
+        this.recoveryState = recoveryState;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     public Hold hold(UUID showId, UUID ownerId, List<UUID> seatIds) {
+        recoveryState.requireReady();
         List<UUID> ordered = validateSelection(showId, ownerId, seatIds);
         return transaction.execute(status -> createHold(showId, ownerId, ordered));
     }
@@ -47,6 +51,7 @@ public class ReservationService {
     }
 
     Hold holdInTransaction(UUID showId, UUID ownerId, List<UUID> ordered) {
+        recoveryState.requireReady();
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
             throw new IllegalStateException("Transaction required");
         return createHold(showId, ownerId, ordered);

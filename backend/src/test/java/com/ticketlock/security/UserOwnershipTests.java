@@ -10,7 +10,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.security.access.AccessDeniedException;
-import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -58,9 +57,9 @@ class UserOwnershipTests {
     }
 
     @Test
-    @WithMockUser(username = "unknown@example.test", roles = "CUSTOMER")
     void serviceIsProtectedEvenWithoutController() {
-        assertThrows(AccessDeniedException.class, () -> service.profile(UUID.randomUUID()));
+        UUID target = account(Role.CUSTOMER).getId();
+        assertThrows(AccessDeniedException.class, () -> service.profile(UUID.randomUUID(), target));
     }
 
     private User account(Role role) {

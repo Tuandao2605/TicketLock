@@ -135,22 +135,22 @@ Script chạy thủ công, không tự chạy khi ứng dụng khởi động. M
 câu INSERT đã được hash BCrypt bằng PasswordEncoder của Spring Security.
 
 Tài khoản local: `admin@ticketlock.test` / `AdminLocal123!`.
-Nhập email vào giao diện React `/login` ở cổng 5173; mở `/me` qua cùng frontend sau khi đăng nhập.
+Nhập email vào giao diện React `/login` ở cổng 5173; mở `/profile` qua cùng frontend sau khi đăng nhập.
 Không cần bật profile dev.
 
 Nếu email đã tồn tại, script giữ nguyên tài khoản và mật khẩu cũ.
 Việc xóa initializer không xóa các tài khoản đã tạo trong database.
-Các endpoint thực hành `/api/admin/**` và `/api/customer/**` đã kiểm tra role tương ứng.
+Các endpoint lab `/hello`, `/me`, `/lab/**`, `/public/**`, `/api/admin/**` và `/api/customer/**` đã được gỡ khỏi ứng dụng production. Nội dung thực hành cũ được giữ trong `docs/mini/`; controller còn cần cho test nằm trong `backend/src/test/java`.
 
-## Endpoint thực hành
+## Endpoint xác thực hiện hành
 
 | Endpoint | Hành vi |
 |---|---|
-| `/hello` | Yêu cầu đăng nhập, trả lời chào |
-| `/lab/session` | Public, tạo session nếu chưa có và tăng `visitCount` |
-| `/lab/session/status` | Public, đọc session hiện có mà không tự tạo session |
+| `/api/users/me` | Đọc hồ sơ của tài khoản trong phiên hiện hành |
+| `/api/v1/events` | Đọc danh sách Event đã công bố |
+| `/api/v1/bookings` | CUSTOMER đọc danh sách booking của chính mình |
 
-Endpoint lab chỉ phục vụ học tập, cần loại bỏ trước khi triển khai thực tế.
+Role ADMIN tạo Event qua `POST /api/v1/events`; role CUSTOMER không có quyền gọi API quản trị.
 
 ## Kiểm tra và đóng gói
 
@@ -183,7 +183,7 @@ Thiết kế và lộ trình học: [TICKETLOCK_MINI_DESIGN.md](docs/mini/TICKET
 
 Thêm header `X-XSRF-TOKEN` với giá trị bằng cookie `XSRF-TOKEN`; Content-Type là
 `application/json`. Thành công trả 204, sai credentials trả 401, đầu vào lỗi
-trả 400, thiếu CSRF trả 403. Gọi GET `/me` với cookie mới để kiểm tra phiên.
+trả 400, thiếu CSRF trả 403. Gọi GET `/api/users/me` với cookie mới để kiểm tra phiên.
 Đăng nhập và logout xóa CSRF cookie cũ; gọi GET `/api/auth/csrf` để nhận cookie mới trước thao tác POST tiếp theo.
 Xem [ngày 6](docs/mini/day-06.md) để lấy pre-request script cho login/logout và kiểm tra idle timeout.
 Form-urlencoded không còn là hợp đồng login. Không còn trang login mặc định
@@ -191,13 +191,13 @@ Form-urlencoded không còn là hợp đồng login. Không còn trang login m�
 
 ### Bài thực hành phân quyền role
 
-| Người gọi | GET /api/admin/hello | GET /api/customer/hello |
+| Người gọi | GET /api/v1/bookings | POST /api/v1/events |
 |---|---|---|
 | Chưa đăng nhập | 401 | 401 |
-| CUSTOMER | 403 | 200 |
-| ADMIN | 200 | 403 |
+| CUSTOMER | 200 | 403 |
+| ADMIN | 403 | 201 |
 
-Các rule `hasRole` đặt trước `anyRequest`. ADMIN không tự kế thừa CUSTOMER.
+Các rule `hasRole` đặt trên controller/use case nghiệp vụ. ADMIN không tự kế thừa CUSTOMER.
 Đăng ký mới luôn tạo CUSTOMER; tài khoản ADMIN local được tạo qua script riêng.
 Khi thử bằng Postman, login JSON kèm CSRF và giữ cookie để gọi endpoint.
 Các bài test phân quyền dùng danh tính giả lập; test JSON login kiểm tra riêng

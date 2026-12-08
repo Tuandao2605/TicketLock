@@ -9,6 +9,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.mock.web.MockHttpSession;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -33,18 +34,16 @@ class JsonLoginTests {
         var csrfCookie = csrfResult.getResponse().getCookie("XSRF-TOKEN");
         assertNotNull(csrfCookie);
         assertNull(csrfResult.getRequest().getSession(false), "CSRF token should not create an HTTP session");
-        var sessionResult = mvc.perform(get("/lab/session")).andReturn();
-        var sessionCookie = sessionResult.getResponse().getCookie("JSESSIONID");
-        assertNotNull(sessionCookie);
-        String oldId = sessionCookie.getValue();
+        var anonymousSession = new MockHttpSession();
+        String oldId = anonymousSession.getId();
 
-        var loginResult = mvc.perform(post("/api/auth/login").cookie(sessionCookie, csrfCookie)
+        var loginResult = mvc.perform(post("/api/auth/login").session(anonymousSession).cookie(csrfCookie)
                 .header(csrf.get("headerName").asString(), csrfCookie.getValue())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(new RegisterRequest(email, "TestPassword123!"))))
                 .andExpect(status().isNoContent()).andReturn();
 
-        sessionCookie = loginResult.getResponse().getCookie("JSESSIONID");
+        var sessionCookie = loginResult.getResponse().getCookie("JSESSIONID");
         assertNotNull(sessionCookie);
         assertNotEquals(oldId, sessionCookie.getValue());
         mvc.perform(get("/me").cookie(sessionCookie))

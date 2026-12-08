@@ -1,53 +1,89 @@
 package com.ticketlock.booking.controller;
 
-import com.ticketlock.booking.dto.BookingError;
+import com.ticketlock.api.dto.ApiError;
 import com.ticketlock.booking.dto.BookingOutcome;
-import com.ticketlock.booking.dto.BookingResponse;
 import com.ticketlock.booking.service.BookingService;
-
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.http.ResponseEntity;
-import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
-import org.springframework.web.bind.annotation.*;
-import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1")
 @PreAuthorize("hasRole('CUSTOMER')")
 public class BookingController {
     private final BookingService service;
-    public BookingController(BookingService service) { this.service = service; }
+
+    public BookingController(BookingService service) {
+        this.service = service;
+    }
+
     @PostMapping("/bookings")
-    public ResponseEntity<?> create(@RequestHeader(value="Idempotency-Key",required=false) String key,
-            @RequestBody Map<String,Object> body, Authentication auth, HttpServletRequest request) {
-        if (body == null || !body.keySet().equals(Set.of("reservationId")) || !(body.get("reservationId") instanceof String id)) throw new IllegalArgumentException();
-        return response(service.create(owner(auth),key,UUID.fromString(id),trace(request)), request, false);
+    public ResponseEntity<?> create(@RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @RequestBody Map<String, Object> body, Authentication authentication, HttpServletRequest request) {
+        if (body == null || !body.keySet().equals(Set.of("reservationId"))
+                || !(body.get("reservationId") instanceof String id)) {
+            throw new IllegalArgumentException("Invalid booking request");
+        }
+        var outcome = service.create(owner(authentication), key, UUID.fromString(id), trace(request));
+        return response(outcome, request, false);
     }
+
     @GetMapping("/booking-requests")
-    public ResponseEntity<?> lookup(@RequestHeader(value="Idempotency-Key",required=false) String key, Authentication auth, HttpServletRequest request) {
-        return response(service.lookup(owner(auth),key),request,true);
+    public ResponseEntity<?> lookup(@RequestHeader(value = "Idempotency-Key", required = false) String key,
+            Authentication authentication, HttpServletRequest request) {
+        return response(service.lookup(owner(authentication), key), request, true);
     }
+
     @GetMapping("/bookings/{id}")
-    public BookingResponse get(@PathVariable UUID id, Authentication auth) { return service.get(owner(auth),id); }
-    @GetMapping("/bookings")
-    public Object list(@RequestParam(defaultValue="0") int page, @RequestParam(defaultValue="20") int size, Authentication auth) { return service.list(owner(auth),page,size); }
-    private ResponseEntity<?> response(BookingOutcome outcome, HttpServletRequest request, boolean lookup) {
-        if (outcome.status().equals("PENDING")) return ResponseEntity.status(202).header("Retry-After","1").body(Map.of("status","PENDING","traceId",trace(request)));
-        if (outcome.status().equals("NOT_FOUND")) return ResponseEntity.status(404).body(error(request,"NOT_FOUND","Không tìm thấy yêu cầu."));
-        if (lookup) return ResponseEntity.ok(outcome.error() == null ? Map.of("status","COMPLETED","booking",outcome.booking()) : Map.of("status","FAILED","error",outcome.error()));
-        return ResponseEntity.status(outcome.httpStatus()).body(outcome.error() == null ? outcome.booking() : outcome.error());
+    public Object get(@PathVariable UUID id, Authentication authentication) {
+        return service.get(owner(authentication), id);
     }
-    @ExceptionHandler({IllegalArgumentException.class, HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
-    ResponseEntity<BookingError> invalid(Exception ex, HttpServletRequest request) { return ResponseEntity.badRequest().body(error(request,"INVALID_REQUEST","Dữ liệu không hợp lệ.")); }
-    @ExceptionHandler(NoSuchElementException.class)
-    ResponseEntity<BookingError> notFound(Exception ex, HttpServletRequest request) { return ResponseEntity.status(404).body(error(request,"NOT_FOUND","Không tìm thấy booking.")); }
-    private UUID owner(Authentication auth) { return UUID.fromString(auth.getName()); }
-    private String trace(HttpServletRequest request) { return (String)request.getAttribute("ticketlock.traceId"); }
-    private BookingError error(HttpServletRequest request,String code,String message) { return new BookingError(code,message,trace(request)); }
+
+    @GetMapping("/bookings")
+    public Object list(@RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size, Authentication authentication) {
+        return service.list(owner(authentication), page, size);
+    }
+
+    private ResponseEntity<?> response(BookingOutcome outcome, HttpServletRequest request, boolean lookup) {
+        if ("PENDING".equals(outcome.status())) {
+            return ResponseEntity.accepted().header("Retry-After", "1")
+                    .body(Map.of("status", "PENDING", "traceId", trace(request)));
+        }
+        if ("NOT_FOUND".equals(outcome.status())) {
+            return ResponseEntity.status(404).body(error(request, "NOT_FOUND", "Không tìm thấy yêu cầu."));
+        }
+        if (lookup) {
+            Object body = outcome.error() == null
+                    ? Map.of("status", "COMPLETED", "booking", outcome.booking())
+                    : Map.of("status", "FAILED", "error", outcome.error());
+            return ResponseEntity.ok(body);
+        }
+        return ResponseEntity.status(outcome.httpStatus())
+                .body(outcome.error() == null ? outcome.booking() : outcome.error());
+    }
+
+    private UUID owner(Authentication authentication) {
+        return UUID.fromString(authentication.getName());
+    }
+
+    private String trace(HttpServletRequest request) {
+        return (String) request.getAttribute("ticketlock.traceId");
+    }
+
+    private ApiError error(HttpServletRequest request, String code, String message) {
+        return new ApiError(code, message, trace(request));
+    }
 }

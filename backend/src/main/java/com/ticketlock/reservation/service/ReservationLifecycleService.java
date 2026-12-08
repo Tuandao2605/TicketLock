@@ -20,13 +20,16 @@ public class ReservationLifecycleService {
     private final Clock clock;
     private final TransactionTemplate transaction;
     private final int batchSize;
+    private final ReservationRecoveryState recoveryState;
 
     public ReservationLifecycleService(ReservationWriteRepository repository, Clock clock, PlatformTransactionManager manager,
-            @Value("${ticketlock.reservation.expiry-batch-size:100}") int batchSize) {
+            @Value("${ticketlock.reservation.expiry-batch-size:100}") int batchSize,
+            ReservationRecoveryState recoveryState) {
         if (batchSize < 1 || batchSize > 1000) throw new IllegalArgumentException("Invalid expiry batch size");
         this.repository = repository;
         this.clock = clock;
         this.batchSize = batchSize;
+        this.recoveryState = recoveryState;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -39,11 +42,13 @@ public class ReservationLifecycleService {
     public Result confirm(UUID reservationId, long version) { return execute(reservationId, version, Action.CONFIRM); }
 
     private Result execute(UUID id, long version, Action action) {
+        recoveryState.requireReady();
         if (id == null || version < 0) throw new IllegalArgumentException("Invalid reservation command");
         return transaction.execute(status -> transition(id, version, action, null));
     }
 
     Result releaseOwned(UUID id, long version, UUID ownerId) {
+        recoveryState.requireReady();
         if (id == null || ownerId == null || version < 0) throw new IllegalArgumentException("Invalid reservation command");
         return transaction.execute(status -> transition(id, version, Action.RELEASE, ownerId));
     }
@@ -87,6 +92,19 @@ public class ReservationLifecycleService {
         for (var candidate : repository.findDue(clock.instant(), batchSize)) {
             try { expire(candidate.id(), candidate.version()); }
             catch (RuntimeException e) { log.error("Unable to expire reservation {}", candidate.id(), e); }
+        }
+    }
+
+    /** Runs all due batches and propagates failures so readiness cannot open on partial recovery. */
+    public int expireDueForRecovery() {
+        int expired = 0;
+        while (true) {
+            var candidates = repository.findDue(clock.instant(), batchSize);
+            if (candidates.isEmpty()) return expired;
+            for (var candidate : candidates) {
+                Result result = transaction.execute(status -> transition(candidate.id(), candidate.version(), Action.EXPIRE, null));
+                if (result == Result.APPLIED) expired++;
+            }
         }
     }
 }

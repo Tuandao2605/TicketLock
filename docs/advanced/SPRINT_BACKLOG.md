@@ -266,6 +266,7 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-015 — Recovery từ PostgreSQL và kiểm thử crash
 
+- **Trạng thái: DONE** — [triển khai, runbook và bằng chứng](sprint-04/ADV_015_RECOVERY.md) ngày 08/12/2026.
 - **P0 · L · Phụ thuộc:** ADV-010, ADV-013.
 - **Quyết định:** Khôi phục trạng thái từ PostgreSQL trước readiness; thử crash trước commit và sau commit trước response.
 - **Phạm vi:** khởi động/reconcile hold hiện hành; xử lý deadline đã qua; fault injection
@@ -637,7 +638,7 @@ Redis session vẫn là mặc định cho portal trong mọi phương án mở r
 
 ## 6. Ticket nên bắt đầu ngay
 
-Tiến trình hiện tại: ADV-001–007 và ADV-009–012 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009 được thực hiện và đóng theo yêu cầu người dùng khi ADV-008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
+Tiến trình hiện tại: ADV-001–007 và ADV-009–015 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009–015 được thực hiện theo yêu cầu người dùng khi ADV-008/008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
 
 Mẫu issue để sao chép:
 

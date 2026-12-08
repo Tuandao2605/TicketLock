@@ -1,5 +1,6 @@
 package com.ticketlock.event.controller;
 
+import com.ticketlock.api.dto.PageResponse;
 import com.ticketlock.event.dto.*;
 import com.ticketlock.event.service.*;
 import jakarta.validation.Valid;

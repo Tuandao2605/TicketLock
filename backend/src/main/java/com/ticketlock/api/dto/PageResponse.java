@@ -1,4 +1,4 @@
-package com.ticketlock.event.dto;
+package com.ticketlock.api.dto;
 
 import java.util.List;
 import org.springframework.data.domain.Page;

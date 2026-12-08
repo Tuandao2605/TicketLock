@@ -23,13 +23,15 @@ public class ReservationRequestService {
     private final ReservationService reservations;
     private final Clock clock;
     private final TransactionTemplate transaction;
+    private final ReservationRecoveryState recoveryState;
 
     public ReservationRequestService(ReservationRequestRepository repository, ReservationReadRepository reads, ReservationService reservations, Clock clock,
-            PlatformTransactionManager manager) {
+            PlatformTransactionManager manager, ReservationRecoveryState recoveryState) {
         this.repository = repository;
         this.reads = reads;
         this.reservations = reservations;
         this.clock = clock;
+        this.recoveryState = recoveryState;
         transaction = new TransactionTemplate(manager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -51,12 +53,13 @@ public class ReservationRequestService {
     }
 
     public Outcome create(UUID owner, String key, UUID show, List<UUID> ids, String traceId) {
+        recoveryState.requireReady();
         byte[] keyHash = keyHash(key);
         List<UUID> ordered = reservations.validateSelection(show, owner, ids);
         byte[] fingerprint = hash(
                 (show + ":" + ordered.stream().map(UUID::toString).collect(java.util.stream.Collectors.joining(",")))
                         .getBytes(StandardCharsets.UTF_8));
-        return transaction.execute(status -> {
+        Outcome outcome = transaction.execute(status -> {
             if (!tryLock(owner, keyHash))
                 return pending();
             Stored existing = find(owner, keyHash);
@@ -78,6 +81,7 @@ public class ReservationRequestService {
                         "Show hoặc ghế không còn khả dụng.", traceId);
             }
         });
+        return outcome;
     }
 
     public Outcome lookup(UUID owner, String key) {

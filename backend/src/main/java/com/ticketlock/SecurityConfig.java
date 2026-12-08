@@ -100,10 +100,7 @@ public class SecurityConfig {
                         }))
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers(HttpMethod.GET, "/api/v1/events", "/api/v1/events/*", "/api/v1/events/*/shows", "/api/v1/shows/*", "/api/v1/shows/*/seats").permitAll()
-                        .requestMatchers("/lab/**", "/public/**", "/api/auth/register", "/api/auth/csrf", "/api/auth/login").permitAll()
-                        .requestMatchers("/blocked").denyAll()
-                        .requestMatchers("/api/admin/**").hasRole("ADMIN")
-                        .requestMatchers("/api/customer/**").hasRole("CUSTOMER")
+                        .requestMatchers("/api/auth/register", "/api/auth/csrf", "/api/auth/login").permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(exceptions -> exceptions
                         .accessDeniedHandler(denied)

@@ -108,9 +108,9 @@ Sau bài lab, dừng backend profile `session-lab`; lần chạy bình thường
 | [RedisSessionConfig](../../backend/src/main/java/com/ticketlock/security/RedisSessionConfig.java) | Indexed session registry và CookieSerializer đặt JSESSIONID, HttpOnly, SameSite=Lax |
 | [SecurityConfig](../../backend/src/main/java/com/ticketlock/SecurityConfig.java) | HttpSessionSecurityContextRepository, cookie CSRF, HTTP authorization, entry point 401 và logout |
 | [LoginController](../../backend/src/main/java/com/ticketlock/auth/controller/LoginController.java) | Gọi session strategy, tạo SecurityContext và `saveContext(...)` |
-| [HelloController](../../backend/src/main/java/com/ticketlock/HelloController.java) | `/me` đọc Authentication sau khi request đi qua security filters |
+| [HelloController test-only](../../backend/src/test/java/com/ticketlock/HelloController.java) | Route demo `/me`; không được đóng gói trong ứng dụng production. API hồ sơ hiện hành là `/api/users/me`. |
 | [SessionLifecycleListener](../../backend/src/main/java/com/ticketlock/security/SessionLifecycleListener.java) | Lắng nghe Spring Session created/deleted/expired; không tự tạo timer hoặc hủy session |
-| [main.jsx](../../frontend/src/main.jsx) | Kiểm tra `/me` khi mount/focus/visibility và thay đổi trạng thái login; khi 401 thì xóa user trên UI |
+| [main.tsx](../../frontend/src/main.tsx) | Entry point hiện hành của frontend; bài lab gốc `/me` không được đóng gói trong backend production |
 
 `expiredSessionStrategy` trong SecurityConfig dành cho phiên bị đánh dấu hết hiệu lực
 bởi concurrent session control (login ở nơi khác). Idle timeout trong bài này do

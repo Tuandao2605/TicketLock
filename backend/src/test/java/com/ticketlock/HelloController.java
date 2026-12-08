@@ -6,6 +6,7 @@ import com.ticketlock.user.service.UserService;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.security.core.Authentication;
+import java.util.UUID;
 
 @RestController
 public class HelloController {
@@ -25,7 +26,7 @@ public class HelloController {
 
     @GetMapping("/me")
     public Map<String, Object> me(Authentication authentication) {
-        var profile = users.currentProfile();
+        var profile = users.currentProfile(UUID.fromString(authentication.getName()));
         return Map.of(
                 "userId", profile.id().toString(),
                 "username", profile.email(),
