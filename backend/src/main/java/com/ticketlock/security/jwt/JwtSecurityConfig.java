@@ -6,7 +6,8 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import java.security.KeyPair;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
-import org.springframework.beans.factory.annotation.Value;
+import java.util.Objects;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -26,10 +27,12 @@ import org.springframework.security.web.SecurityFilterChain;
 
 @Configuration
 @Profile("jwt")
+@EnableConfigurationProperties(JwtProperties.class)
 public class JwtSecurityConfig {
     @Bean
-    public KeyPair jwtKeyPair(@Value("${ticketlock.jwt.private-key}") Resource privateKey,
-            @Value("${ticketlock.jwt.public-key}") Resource publicKey) throws Exception {
+    public KeyPair jwtKeyPair(JwtProperties properties) throws Exception {
+        Resource privateKey = Objects.requireNonNull(properties.privateKey(), "Thiếu cấu hình ticketlock.jwt.private-key");
+        Resource publicKey = Objects.requireNonNull(properties.publicKey(), "Thiếu cấu hình ticketlock.jwt.public-key");
         try (var privateStream = privateKey.getInputStream(); var publicStream = publicKey.getInputStream()) {
             return new KeyPair(RsaKeyConverters.x509().convert(publicStream),
                     RsaKeyConverters.pkcs8().convert(privateStream));
@@ -44,8 +47,9 @@ public class JwtSecurityConfig {
     }
 
     @Bean
-    public JwtDecoder jwtDecoder(KeyPair keys, @Value("${ticketlock.jwt.issuer}") String issuer,
-            @Value("${ticketlock.jwt.audience}") String audience) {
+    public JwtDecoder jwtDecoder(KeyPair keys, JwtProperties properties) {
+        String issuer = Objects.requireNonNull(properties.issuer(), "Thiếu cấu hình ticketlock.jwt.issuer");
+        String audience = Objects.requireNonNull(properties.audience(), "Thiếu cấu hình ticketlock.jwt.audience");
         var decoder = NimbusJwtDecoder.withPublicKey((RSAPublicKey) keys.getPublic())
                 .signatureAlgorithm(SignatureAlgorithm.RS256).build();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(

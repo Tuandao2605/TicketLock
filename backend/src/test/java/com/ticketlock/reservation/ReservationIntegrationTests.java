@@ -596,4 +596,215 @@ class ReservationIntegrationTests {
             assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM bookings WHERE reservation_id=?", Integer.class, hold.id()));
         } finally { clean(f); }
     }
+
+    @Test void recoveryBlocksWriteApisWithHttp503AndProcessesMultipleBatches() throws Exception {
+        Fixture f = fixture(List.of("A1", "A2", "A3", "A4"));
+        UUID owner = UUID.randomUUID();
+        try {
+            var hold1 = reservations.hold(f.show(), owner, List.of(f.seats().get(0)));
+            var hold2 = reservations.hold(f.show(), owner, List.of(f.seats().get(1)));
+            var hold3 = reservations.hold(f.show(), owner, List.of(f.seats().get(2)));
+            var activeHold = reservations.hold(f.show(), owner, List.of(f.seats().get(3)));
+            var past = java.sql.Timestamp.from(Instant.now().minusSeconds(5));
+            for (var expired : List.of(hold1, hold2, hold3)) {
+                jdbc.update("UPDATE reservations SET created_at=?, expires_at=? WHERE id=?",
+                        java.sql.Timestamp.from(Instant.now().minusSeconds(605)), past, expired.id());
+                jdbc.update("UPDATE show_seats SET hold_expires_at=? WHERE reservation_id=?", past, expired.id());
+            }
+
+            var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            assertNotNull(csrfCookie);
+            var customer = user(owner.toString()).roles("CUSTOMER");
+
+            recoveryState.beginRecovery();
+            try {
+                mvc.perform(post("/api/v1/reservations").with(customer).cookie(csrfCookie)
+                        .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "rec-hold")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"showId\":\"" + f.show() + "\",\"showSeatIds\":[\"" + f.seats().get(0) + "\"]}"))
+                        .andExpect(status().isServiceUnavailable())
+                        .andExpect(jsonPath("$.code").value("RECOVERY_IN_PROGRESS"))
+                        .andExpect(jsonPath("$.traceId").isNotEmpty());
+                mvc.perform(delete("/api/v1/reservations/" + activeHold.id()).with(customer).cookie(csrfCookie)
+                        .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("X-Reservation-Version", "0"))
+                        .andExpect(status().isServiceUnavailable())
+                        .andExpect(jsonPath("$.code").value("RECOVERY_IN_PROGRESS"));
+                mvc.perform(post("/api/v1/bookings").with(customer).cookie(csrfCookie)
+                        .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "rec-book")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reservationId\":\"" + activeHold.id() + "\"}"))
+                        .andExpect(status().isServiceUnavailable())
+                        .andExpect(jsonPath("$.code").value("RECOVERY_IN_PROGRESS"));
+                mvc.perform(get("/api/v1/reservations/" + activeHold.id()).with(customer))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.status").value("HELD"));
+            } finally {
+                recoveryState.completeRecovery();
+            }
+
+            var failingWrites = new ReservationWriteRepository(jdbc) {
+                @Override public List<Candidate> findDue(Instant now, int limit) { throw new IllegalStateException("db down"); }
+            };
+            var failingRunner = new ReservationRecoveryRunner(recoveryState,
+                    new ReservationLifecycleService(failingWrites, Clock.systemUTC(), transactionManager, 2, recoveryState));
+            assertThrows(IllegalStateException.class, failingRunner::recover);
+            assertFalse(recoveryState.isReady());
+
+            var batchedRunner = new ReservationRecoveryRunner(recoveryState,
+                    new ReservationLifecycleService(reservationWrites, Clock.systemUTC(), transactionManager, 2, recoveryState));
+            batchedRunner.recover();
+
+            assertTrue(recoveryState.isReady());
+            for (var expired : List.of(hold1, hold2, hold3)) {
+                assertEquals("EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, expired.id()));
+            }
+            assertEquals("HELD", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, activeHold.id()));
+            assertEquals(3, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
+        } finally {
+            recoveryState.completeRecovery();
+            clean(f);
+        }
+    }
+
+    @Test void reservationAndBookingHttpEndpointsReturn202ConflictAndPagination() throws Exception {
+        Fixture f = fixture(List.of("A1", "A2", "A3"));
+        UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch showLocked = new CountDownLatch(1), unlock = new CountDownLatch(1);
+        try {
+            var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            assertNotNull(csrfCookie);
+            var customer = user(owner.toString()).roles("CUSTOMER");
+
+            var hold = reservations.hold(f.show(), other, List.of(f.seats().get(0)));
+            String conflictBody = "{\"showId\":\"" + f.show() + "\",\"showSeatIds\":[\"" + f.seats().get(0) + "\"]}";
+            mvc.perform(post("/api/v1/reservations").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "http-res-conflict")
+                    .contentType(MediaType.APPLICATION_JSON).content(conflictBody))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("SEAT_UNAVAILABLE"));
+            mvc.perform(post("/api/v1/reservations").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "http-res-conflict")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"showId\":\"" + f.show() + "\",\"showSeatIds\":[\"" + f.seats().get(1) + "\"]}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+
+            var blocker = pool.submit(() -> transactions.executeWithoutResult(s -> {
+                jdbc.queryForObject("SELECT id FROM shows WHERE id=? FOR UPDATE", UUID.class, f.show());
+                showLocked.countDown();
+                try { if (!unlock.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("timeout"); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+            }));
+            assertTrue(showLocked.await(5, TimeUnit.SECONDS));
+            String pendingKey = "http-pending-" + UUID.randomUUID();
+            String pendingBody = "{\"showId\":\"" + f.show() + "\",\"showSeatIds\":[\"" + f.seats().get(1) + "\"]}";
+            var inFlight = pool.submit(() -> requests.create(owner, pendingKey, f.show(), List.of(f.seats().get(1)), "trace"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            int waiting = 0;
+            while (System.nanoTime() < deadline) {
+                waiting = jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT status FROM shows WHERE id = %'", Integer.class);
+                if (waiting > 0) break;
+                Thread.sleep(10);
+            }
+            assertTrue(waiting > 0);
+            mvc.perform(post("/api/v1/reservations").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", pendingKey)
+                    .contentType(MediaType.APPLICATION_JSON).content(pendingBody))
+                    .andExpect(status().isAccepted())
+                    .andExpect(header().string("Retry-After", "1"))
+                    .andExpect(jsonPath("$.status").value("PENDING"));
+            mvc.perform(get("/api/v1/reservation-requests").with(customer).header("Idempotency-Key", pendingKey))
+                    .andExpect(status().isAccepted())
+                    .andExpect(header().string("Retry-After", "1"))
+                    .andExpect(jsonPath("$.status").value("PENDING"));
+            unlock.countDown();
+            blocker.get(10, TimeUnit.SECONDS);
+            inFlight.get(10, TimeUnit.SECONDS);
+
+            var holdA = reservations.hold(f.show(), owner, List.of(f.seats().get(2)));
+            mvc.perform(post("/api/v1/bookings").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "book-404")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"reservationId\":\"" + UUID.randomUUID() + "\"}"))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+            mvc.perform(post("/api/v1/bookings").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "book-1")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"reservationId\":\"" + holdA.id() + "\"}"))
+                    .andExpect(status().isCreated());
+            mvc.perform(post("/api/v1/bookings").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "book-2")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"reservationId\":\"" + holdA.id() + "\"}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("BOOKING_EXISTS"));
+
+            assertEquals(Result.APPLIED, lifecycleAt(hold.createdAt()).release(hold.id(), hold.version()));
+            var holdC = reservations.hold(f.show(), owner, List.of(f.seats().get(0)));
+            mvc.perform(post("/api/v1/bookings").with(customer).cookie(csrfCookie)
+                    .header("X-XSRF-TOKEN", csrfCookie.getValue()).header("Idempotency-Key", "book-3")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"reservationId\":\"" + holdC.id() + "\"}"))
+                    .andExpect(status().isCreated());
+            mvc.perform(get("/api/v1/bookings?page=0&size=1").with(customer))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items.length()").value(1))
+                    .andExpect(jsonPath("$.totalElements").value(2));
+            mvc.perform(get("/api/v1/bookings?page=1&size=1").with(customer))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items.length()").value(1))
+                    .andExpect(jsonPath("$.totalElements").value(2));
+            mvc.perform(get("/api/v1/bookings?page=-1").with(customer))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            mvc.perform(get("/api/v1/bookings?size=101").with(customer))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        } finally {
+            unlock.countDown();
+            pool.shutdownNow();
+            jdbc.update("DELETE FROM booking_requests WHERE owner_id=?", owner);
+            jdbc.update("DELETE FROM reservation_requests WHERE owner_id=?", owner);
+            clean(f);
+        }
+    }
+
+    @Test void bookingCommitFailureRollsBackAndLostResponseAfterCommitReplaysSameBooking() {
+        Fixture f = fixture();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String function = "test_crash_book_fail_" + suffix, trigger = "test_crash_book_trigger_" + suffix;
+        UUID owner = UUID.randomUUID();
+        try {
+            var hold = reservations.hold(f.show(), owner, f.seats());
+            jdbc.execute("CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                    + "IF NEW.owner_id = '" + owner + "'::uuid THEN RAISE EXCEPTION 'injected booking pre-commit failure'; END IF; RETURN NEW; END $$");
+            jdbc.execute("CREATE CONSTRAINT TRIGGER " + trigger + " AFTER INSERT ON booking_requests DEFERRABLE INITIALLY DEFERRED "
+                    + "FOR EACH ROW EXECUTE FUNCTION " + function + "()");
+            assertThrows(org.springframework.orm.jpa.JpaSystemException.class,
+                    () -> bookings.create(owner, "book-before-" + UUID.randomUUID(), hold.id(), "before"));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM bookings WHERE reservation_id=?", Integer.class, hold.id()));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM booking_requests WHERE owner_id=?", Integer.class, owner));
+            jdbc.execute("DROP TRIGGER " + trigger + " ON booking_requests");
+            jdbc.execute("DROP FUNCTION " + function + "()");
+
+            String afterKey = "book-after-" + UUID.randomUUID();
+            assertThrows(SimulatedCrash.class, () -> {
+                var committed = bookings.create(owner, afterKey, hold.id(), "after");
+                assertEquals("COMPLETED", committed.status());
+                throw new SimulatedCrash();
+            });
+            UUID committedBookingId = jdbc.queryForObject("SELECT booking_id FROM booking_requests WHERE owner_id=?", UUID.class, owner);
+            var replay = bookings.create(owner, afterKey, hold.id(), "retry");
+            assertEquals("COMPLETED", replay.status());
+            assertEquals(committedBookingId, replay.booking().id());
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM bookings WHERE reservation_id=?", Integer.class, hold.id()));
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + trigger + " ON booking_requests");
+            jdbc.execute("DROP FUNCTION IF EXISTS " + function + "()");
+            jdbc.update("DELETE FROM booking_requests WHERE owner_id=?", owner);
+            clean(f);
+        }
+    }
 }

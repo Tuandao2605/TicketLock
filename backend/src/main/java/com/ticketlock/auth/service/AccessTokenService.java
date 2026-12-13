@@ -1,14 +1,15 @@
 package com.ticketlock.auth.service;
 
 import com.ticketlock.auth.dto.LoginRequest;
+import com.ticketlock.security.jwt.JwtProperties;
 import com.ticketlock.user.api.UserAccounts;
 import com.ticketlock.user.api.UserAccounts.Account;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -29,17 +30,16 @@ public class AccessTokenService {
     private final Duration ttl;
 
     public AccessTokenService(AuthenticationManager authenticationManager, UserAccounts users,
-            JwtEncoder encoder, @Value("${ticketlock.jwt.issuer}") String issuer,
-            @Value("${ticketlock.jwt.audience}") String audience,
-            @Value("${ticketlock.jwt.access-ttl}") Duration ttl) {
-        if (ttl.isNegative() || ttl.isZero() || ttl.compareTo(Duration.ofHours(1)) > 0) {
+            JwtEncoder encoder, JwtProperties properties) {
+        Duration ttl = properties.accessTtl();
+        if (ttl == null || ttl.isNegative() || ttl.isZero() || ttl.compareTo(Duration.ofHours(1)) > 0) {
             throw new IllegalArgumentException("Access token TTL phải lớn hơn 0 và không quá một giờ.");
         }
         this.authenticationManager = authenticationManager;
         this.users = users;
         this.encoder = encoder;
-        this.issuer = issuer;
-        this.audience = audience;
+        this.issuer = Objects.requireNonNull(properties.issuer(), "Thiếu cấu hình ticketlock.jwt.issuer");
+        this.audience = Objects.requireNonNull(properties.audience(), "Thiếu cấu hình ticketlock.jwt.audience");
         this.ttl = ttl;
     }
 

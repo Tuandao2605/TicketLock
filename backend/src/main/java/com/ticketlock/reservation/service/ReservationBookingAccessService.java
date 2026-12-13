@@ -1,14 +1,15 @@
 package com.ticketlock.reservation.service;
 
 import com.ticketlock.reservation.api.ReservationBookingAccess;
-import com.ticketlock.reservation.api.ReservationBookingAccess.LockedReservation;
 import com.ticketlock.reservation.repository.ReservationWriteRepository;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Implements Reservation's narrow booking API while preserving its lock order. */
+/**
+ * Implements Reservation's narrow booking API while preserving its lock order.
+ */
 @Service
 public class ReservationBookingAccessService implements ReservationBookingAccess {
     private final ReservationWriteRepository reservations;
@@ -32,7 +33,8 @@ public class ReservationBookingAccessService implements ReservationBookingAccess
             throw new IllegalStateException("Booking transaction required");
         }
         Optional<UUID> showId = reservations.findShowId(reservationId);
-        if (showId.isEmpty()) return Optional.empty();
+        if (showId.isEmpty())
+            return Optional.empty();
         reservations.lockShow(showId.get());
         return reservations.lockReservation(reservationId)
                 .map(row -> new LockedReservation(row.ownerId(), row.status(), row.expiresAt()));

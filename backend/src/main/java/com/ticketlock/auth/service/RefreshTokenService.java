@@ -3,6 +3,7 @@ package com.ticketlock.auth.service;
 import com.ticketlock.auth.dto.TokenResponse;
 import com.ticketlock.auth.entity.RefreshToken;
 import com.ticketlock.auth.repository.RefreshTokenRepository;
+import com.ticketlock.security.jwt.JwtProperties;
 import com.ticketlock.user.api.UserAccounts;
 import com.ticketlock.user.api.UserAccounts.Account;
 import java.nio.charset.StandardCharsets;
@@ -14,7 +15,6 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,8 +30,9 @@ public class RefreshTokenService {
     private final Duration refreshTtl;
 
     public RefreshTokenService(RefreshTokenRepository tokens, AccessTokenService accessTokens, UserAccounts users,
-            @Value("${ticketlock.jwt.refresh-ttl}") Duration refreshTtl) {
-        if (refreshTtl.isNegative() || refreshTtl.isZero() || refreshTtl.compareTo(Duration.ofDays(30)) > 0) {
+            JwtProperties properties) {
+        Duration refreshTtl = properties.refreshTtl();
+        if (refreshTtl == null || refreshTtl.isNegative() || refreshTtl.isZero() || refreshTtl.compareTo(Duration.ofDays(30)) > 0) {
             throw new IllegalArgumentException("Refresh token TTL phải lớn hơn 0 và không quá 30 ngày.");
         }
         this.tokens = tokens;

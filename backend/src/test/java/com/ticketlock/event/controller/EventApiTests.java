@@ -77,4 +77,48 @@ class EventApiTests {
         mvc.perform(get("/api/v1/events?page=-1")).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(get("/api/v1/shows/not-a-uuid")).andExpect(status().isBadRequest());
     }
+
+    @Test void draftShowsAndInvalidPricingAreRejectedAndLateSeatImportRequiresRepricing() throws Exception {
+        var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+        var admin = user("admin").roles("ADMIN");
+        var created = mvc.perform(post("/api/v1/events").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"Draft Show\",\"description\":\"Test\"}"))
+                .andExpect(status().isCreated()).andReturn();
+        String eventId = json.readTree(created.getResponse().getContentAsString()).get("id").asString();
+        var showResult = mvc.perform(post("/api/v1/events/" + eventId + "/shows").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"startsAt\":\"2099-01-01T12:00:00Z\",\"venue\":\"Hall\"}"))
+                .andExpect(status().isCreated()).andReturn();
+        String showId = json.readTree(showResult.getResponse().getContentAsString()).get("id").asString();
+
+        mvc.perform(post("/api/v1/shows/" + showId + "/seats/import").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"labels\":[\"A1\",\"A2\"]}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/api/v1/shows/" + showId + "/seats"))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+        mvc.perform(get("/api/v1/events/" + eventId + "/shows"))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+
+        mvc.perform(put("/api/v1/shows/" + showId + "/price").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"amount\":-1,\"currency\":\"VND\"}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        mvc.perform(put("/api/v1/shows/" + showId + "/price").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"amount\":100000,\"currency\":\"vnd\"}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        mvc.perform(put("/api/v1/shows/" + showId + "/price").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"amount\":100000,\"currency\":\"VND\"}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/v1/shows/" + showId + "/seats/import").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"labels\":[\"A3\"]}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/v1/shows/" + showId + "/publish").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("STATE_CONFLICT"));
+        mvc.perform(put("/api/v1/shows/" + showId + "/price").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"amount\":120000,\"currency\":\"VND\"}"))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/v1/shows/" + showId + "/publish").with(admin).cookie(csrfCookie).header("X-XSRF-TOKEN", csrfCookie.getValue()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PUBLISHED"));
+        mvc.perform(get("/api/v1/shows/" + showId + "/seats"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.seats.length()").value(3));
+    }
 }

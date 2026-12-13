@@ -276,6 +276,7 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-016 — Baseline HTTP và demo M1
 
+- **Trạng thái: DONE** — [baseline, kết quả và cách tái lập](sprint-04/ADV_016_HTTP_BASELINE.md) ngày 12/12/2026.
 - **P1 · M · Phụ thuộc:** ADV-012, ADV-014, ADV-015.
 - **Quyết định:** Đo HTTP baseline với workload ghế nóng và phân bố đều; báo cáo success, conflict và latency riêng.
 - **Phạm vi:** load test baseline DB, workload đều/hot seat, metrics success/conflict,
@@ -638,7 +639,7 @@ Redis session vẫn là mặc định cho portal trong mọi phương án mở r
 
 ## 6. Ticket nên bắt đầu ngay
 
-Tiến trình hiện tại: ADV-001–007 và ADV-009–015 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009–015 được thực hiện theo yêu cầu người dùng khi ADV-008/008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
+Tiến trình hiện tại: ADV-001–007 và ADV-009–016 đã DONE; ADV-008 và ADV-008A vẫn cần review theo thứ tự. ADV-009–016 được thực hiện theo yêu cầu người dùng khi ADV-008/008A còn REVIEW. Không bắt đầu Disruptor hoặc Kafka trước khi có baseline ghế/hold đúng để so sánh.
 
 Mẫu issue để sao chép:
 

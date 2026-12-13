@@ -22,6 +22,8 @@ const { default: Dashboard } = await vite.ssrLoadModule('/src/features/home/Dash
 const { default: EventsPage } = await vite.ssrLoadModule('/src/features/events/EventsPage.tsx');
 const { default: BookingsPage } = await vite.ssrLoadModule('/src/features/booking/BookingsPage.tsx');
 const { default: HoldPanel } = await vite.ssrLoadModule('/src/features/booking/HoldPanel.tsx');
+const { default: Login } = await vite.ssrLoadModule('/src/features/auth/Login.tsx');
+const { default: Registration } = await vite.ssrLoadModule('/src/features/auth/Registration.tsx');
 const { resolvePage } = await vite.ssrLoadModule('/src/app/routes.js');
 const root = createRoot(document.getElementById('root'));
 const originalFetch = globalThis.fetch;
@@ -420,6 +422,91 @@ test('unsupported tab locking prevents unsafe hold creation', async () => {
     assert.match(document.body.textContent, /chưa hỗ trợ giữ ghế độc lập/);
     assert.equal(buttonWithText('Giữ ghế đã chọn'), undefined);
   } finally { Object.defineProperty(navigator, 'locks', { value: normalLocks, configurable: true }); }
+});
+
+const setInput = async (selector, value) => {
+  const input = document.querySelector(selector);
+  assert.ok(input);
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set;
+  await React.act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+};
+
+const submitForm = async () => {
+  const form = document.querySelector('form');
+  assert.ok(form);
+  await React.act(async () => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+  await flush();
+};
+
+test('login toggles password visibility, shows 401 error, and handles session logout', async () => {
+  document.cookie = 'XSRF-TOKEN=auth-csrf';
+  let loggedIn = false;
+  globalThis.fetch = async (path, options = {}) => {
+    if (path === '/me') return loggedIn ? response({ username: 'user@ticketlock.test' }) : new Response('', { status: 401 });
+    if (path === '/api/auth/csrf') return response({ cookieName: 'XSRF-TOKEN', headerName: 'X-XSRF-TOKEN' });
+    if (path === '/api/auth/login') {
+      assert.equal(options.headers['X-XSRF-TOKEN'], 'auth-csrf');
+      return new Response('', { status: 401 });
+    }
+    if (path === '/api/auth/logout') {
+      loggedIn = false;
+      return new Response('', { status: 204 });
+    }
+    throw new Error(`Unexpected route: ${path}`);
+  };
+  await render(React.createElement(Login));
+  const passwordInput = document.querySelector('#login-password');
+  assert.equal(passwordInput.type, 'password');
+  await click(buttonWithText('Hiện'));
+  assert.equal(document.querySelector('#login-password').type, 'text');
+  await setInput('#login-email', 'user@ticketlock.test');
+  await setInput('#login-password', 'WrongPass123!');
+  await submitForm();
+  assert.match(document.querySelector('[role="alert"]').textContent, /Email hoặc mật khẩu không chính xác/);
+
+  loggedIn = true;
+  await React.act(async () => window.dispatchEvent(new dom.window.Event('focus')));
+  await flush();
+  assert.match(document.body.textContent, /Xin chào, user@ticketlock\.test/);
+  await click(buttonWithText('Đăng xuất'));
+  assert.ok(document.querySelector('#login-email'));
+});
+
+test('registration enforces 72-byte UTF-8 password limit and displays server responses', async () => {
+  document.cookie = 'XSRF-TOKEN=reg-csrf';
+  let registerCalls = 0;
+  let serverStatus = 409;
+  globalThis.fetch = async (path, options = {}) => {
+    if (path === '/api/auth/csrf') return response({ cookieName: 'XSRF-TOKEN', headerName: 'X-XSRF-TOKEN' });
+    if (path === '/api/auth/register') {
+      registerCalls++;
+      assert.equal(options.headers['X-XSRF-TOKEN'], 'reg-csrf');
+      return serverStatus === 201
+        ? new Response(JSON.stringify({ message: 'Đăng ký thành công.' }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+        : new Response(JSON.stringify({ message: 'Email này đã được đăng ký.' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected route: ${path}`);
+  };
+  await render(React.createElement(Registration));
+  await setInput('#email', 'new@ticketlock.test');
+  await setInput('#password', 'ấ'.repeat(25)); // 25 ký tự nhưng 75 bytes UTF-8 (> 72 bytes)
+  await submitForm();
+  assert.equal(registerCalls, 0);
+  assert.match(document.querySelector('[role="alert"]').textContent, /tối đa 72 ký tự/);
+
+  await setInput('#password', 'ValidPass123!');
+  await submitForm();
+  assert.equal(registerCalls, 1);
+  assert.match(document.querySelector('[role="alert"]').textContent, /Email này đã được đăng ký/);
+
+  serverStatus = 201;
+  await submitForm();
+  assert.equal(registerCalls, 2);
+  assert.match(document.querySelector('[role="status"]').textContent, /Đăng ký thành công/);
+  assert.equal(document.querySelector('#password').value, '');
 });
 
 test.after(async () => {
