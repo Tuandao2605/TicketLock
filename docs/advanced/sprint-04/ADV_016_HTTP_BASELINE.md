@@ -52,3 +52,25 @@ Mặc định script warm-up riêng, chạy 3 iteration × 2 workload × 2.000 r
 - Summary JSON lưu cấu hình, từng iteration, success/conflict, p50/p95/p99/max, invariant, số liệu lock wait và môi trường runtime của benchmark client.
 - CSV lưu status và latency từng request.
 - Thư mục `adv016-results/` là bằng chứng run; các lần thử trước khi đủ cấu hình 6 workload đã bị loại khỏi kết quả.
+
+---
+
+## Bổ sung kịch bản tranh 100 ghế (`hot-100`, đo ngày 13/12/2026)
+
+Để quan sát rõ ngưỡng trung gian giữa tranh 1 ghế (`hot-seat`) và chọn đều 5.000 ghế (`uniform`), [adv016_http_baseline.py](../../../scripts/adv016_http_baseline.py) được bổ sung kịch bản **`hot-100`**: **2.000 request** đồng thời (32 worker) chọn ngẫu nhiên có hoàn lại trong **100 ghế nóng đầu tiên** của show 5.000 ghế (`--scenarios hot-seat,hot-100,uniform`, `--hot-pool-seats 100`).
+
+Kết quả run đầy đủ cả 3 workload (`3 iteration × 3 workload`, lưu tại `adv016-results/adv016-20261213T045400Z-summary.json` và `adv016-results/adv016-20261213T045400Z-requests.csv`):
+
+| Workload | Request/s | Hold thành công/s | Thành công | Conflict | p95 latency | Lock wait (lower bound / peak) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hot-seat` (2.000 req / 1 ghế) | 572,107 | 0,286 | 1/2.000 (0,05%) | 1.999/2.000 (99,95%) | 68,496 ms | 14.650–38.900 ms / 9 waiter |
+| **`hot-100` (2.000 req / 100 ghế)** | **794,310** | **39,715** | **100/2.000 (5,00%)** | **1.900/2.000 (95,00%)** | **75,977 ms** | **16.250–42.600 ms / 9 waiter** |
+| `uniform` (2.000 req / 5.000 ghế) | 218,213 | 180,244 | 82,15% | 17,85% | 166,606 ms | 28.150–91.850 ms / 9 waiter |
+
+Cả **9/9 iteration** đều chỉ trả HTTP `201` hoặc `409` và đạt trọn vẹn các DB invariant (riêng `hot-100` ở cả 3 iteration đều giữ sạch 100/100 ghế: `held_seats == reservations == reservation_seats == distinct_holds == 100`).
+
+Lệnh chạy riêng bài test 100 ghế:
+
+```bash
+ADV016_APPLICATION_JAVA_VERSION=21.0.13.1 python3 scripts/adv016_http_baseline.py --scenarios hot-100 --hot-pool-seats 100
+```

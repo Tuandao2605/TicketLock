@@ -1,0 +1,27 @@
+{
+  "run_id": "20261213T063237Z",
+  "mode": "java21-virtual-threads-simultaneous-burst",
+  "scenario": "hot-100",
+  "simultaneous_virtual_threads": 2000,
+  "seats_per_show": 5000,
+  "hot_pool_seats": 100,
+  "show_id": "01a26e1a-8074-74f9-9e7c-b16c64fae89d",
+  "duration_seconds": 4.148,
+  "request_throughput_per_second": 482.176,
+  "hold_success_throughput_per_second": 24.109,
+  "status_counts": {"201": 100, "409": 1839, "0": 61},
+  "codes": {"SEAT_UNAVAILABLE": 1839, "IOException": 61},
+  "latency_ms": {
+    "p50": 2285.940,
+    "p95": 3769.840,
+    "p99": 3979.524,
+    "max": 4011.725
+  },
+  "database_invariant": {
+    "ok": false,
+    "held_seats": 100,
+    "reservations": 100,
+    "reservation_seats": 100,
+    "distinct_holds": 100
+  }
+}

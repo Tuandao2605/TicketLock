@@ -128,8 +128,7 @@ class SeatLayoutIntegrationTests {
             layouts.importSeats(ids[1], List.of("A1"));
             layouts.setUniformPrice(ids[1], 100000, "VND");
             var start = new CountDownLatch(1);
-            ExecutorService pool = Executors.newFixedThreadPool(2);
-            try {
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 Future<Boolean> publish = pool.submit(() -> {
                     await(start);
                     try { eventService.publishShow(ids[1]); return true; }
@@ -151,7 +150,7 @@ class SeatLayoutIntegrationTests {
                     eventService.publishShow(ids[1]);
                 }
                 assertThrows(IllegalStateException.class, () -> layouts.importSeats(ids[1], List.of("A3")));
-            } finally { pool.shutdownNow(); }
+            }
         } finally {
             transactions.executeWithoutResult(status -> {
                 jdbc.update("DELETE FROM show_seats WHERE show_id = ?", ids[1]);

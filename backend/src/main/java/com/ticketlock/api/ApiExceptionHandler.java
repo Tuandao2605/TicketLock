@@ -5,6 +5,7 @@ import com.ticketlock.reservation.service.ReservationRecoveryState.RecoveryInPro
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.NoSuchElementException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -40,6 +41,12 @@ public class ApiExceptionHandler {
     public ResponseEntity<ApiError> recovering(HttpServletRequest request) {
         return error(request, HttpStatus.SERVICE_UNAVAILABLE, "RECOVERY_IN_PROGRESS",
                 "Hệ thống đang khôi phục trạng thái đặt ghế. Vui lòng thử lại.");
+    }
+
+    @ExceptionHandler(PessimisticLockingFailureException.class)
+    public ResponseEntity<ApiError> lockTimeout(HttpServletRequest request) {
+        return error(request, HttpStatus.SERVICE_UNAVAILABLE, "LOCK_TIMEOUT",
+                "Hệ thống đang bận xử lý yêu cầu đồng thời. Vui lòng thử lại.");
     }
 
     private ResponseEntity<ApiError> error(HttpServletRequest request, HttpStatus status, String code, String message) {

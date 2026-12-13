@@ -327,8 +327,7 @@ class ReservationIntegrationTests {
 
     @Test void confirmAndExpireRaceHasOneWinner() throws Exception {
         Fixture f = fixture();
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var hold = reservations.hold(f.show(), UUID.randomUUID(), f.seats());
             var before = lifecycleAt(hold.expiresAt().minusNanos(1000));
             var at = lifecycleAt(hold.expiresAt());
@@ -339,7 +338,7 @@ class ReservationIntegrationTests {
             Result c = confirm.get(15, TimeUnit.SECONDS), e = expire.get(15, TimeUnit.SECONDS);
             assertTrue((c == Result.APPLIED && e == Result.STALE) || (c == Result.STALE && e == Result.APPLIED));
             assertEquals(c == Result.APPLIED ? "CONFIRMED" : "EXPIRED", jdbc.queryForObject("SELECT status FROM reservations WHERE id=?", String.class, hold.id()));
-        } finally { pool.shutdownNow(); clean(f); }
+        } finally { clean(f); }
     }
 
     @Test void idempotentReplayAndLookupPersistOriginalResult() {
@@ -393,33 +392,35 @@ class ReservationIntegrationTests {
     }
 
     @Test void concurrentSameKeyReportsPendingThenReplaysCommittedResult() throws Exception {
-        Fixture f = fixture(); ExecutorService pool = Executors.newFixedThreadPool(2);
+        Fixture f = fixture();
         CountDownLatch showLocked = new CountDownLatch(1), unlock = new CountDownLatch(1);
-        try {
-            UUID owner = UUID.randomUUID(); String key = UUID.randomUUID().toString();
-            var blocker = pool.submit(() -> transactions.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT id FROM shows WHERE id=? FOR UPDATE", UUID.class, f.show());
-                showLocked.countDown(); try { if (!unlock.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("timeout"); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
-            }));
-            assertTrue(showLocked.await(5, TimeUnit.SECONDS));
-            var first = pool.submit(() -> requests.create(owner, key, f.show(), f.seats(), "trace"));
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            int waiting = 0;
-            while (System.nanoTime() < deadline) {
-                waiting = jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT status FROM shows WHERE id = %'", Integer.class);
-                if (waiting > 0) break;
-                Thread.sleep(10);
-            }
-            assertTrue(waiting > 0, "create request did not reach the locked show");
-            assertEquals("PENDING", requests.lookup(owner, key).status());
-            assertEquals("PENDING", requests.create(owner, key, f.show(), f.seats(), "trace").status());
-            unlock.countDown(); blocker.get(10, TimeUnit.SECONDS);
-            var completed = first.get(10, TimeUnit.SECONDS);
-            assertEquals(completed.reservation(), requests.lookup(owner, key).reservation());
-            assertEquals(completed.reservation(), requests.create(owner, key, f.show(), f.seats(), "trace").reservation());
-            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
-        } finally { unlock.countDown(); pool.shutdownNow(); clean(f); }
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                UUID owner = UUID.randomUUID(); String key = UUID.randomUUID().toString();
+                var blocker = pool.submit(() -> transactions.executeWithoutResult(s -> {
+                    jdbc.queryForObject("SELECT id FROM shows WHERE id=? FOR UPDATE", UUID.class, f.show());
+                    showLocked.countDown(); try { if (!unlock.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("timeout"); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+                }));
+                assertTrue(showLocked.await(5, TimeUnit.SECONDS));
+                var first = pool.submit(() -> requests.create(owner, key, f.show(), f.seats(), "trace"));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                int waiting = 0;
+                while (System.nanoTime() < deadline) {
+                    waiting = jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT status FROM shows WHERE id = %'", Integer.class);
+                    if (waiting > 0) break;
+                    Thread.sleep(10);
+                }
+                assertTrue(waiting > 0, "create request did not reach the locked show");
+                assertEquals("PENDING", requests.lookup(owner, key).status());
+                assertEquals("PENDING", requests.create(owner, key, f.show(), f.seats(), "trace").status());
+                unlock.countDown(); blocker.get(10, TimeUnit.SECONDS);
+                var completed = first.get(10, TimeUnit.SECONDS);
+                assertEquals(completed.reservation(), requests.lookup(owner, key).reservation());
+                assertEquals(completed.reservation(), requests.create(owner, key, f.show(), f.seats(), "trace").reservation());
+                assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
+            } finally { unlock.countDown(); }
+        } finally { clean(f); }
     }
 
     @Test void reservationEndpointsEnforceCustomerCsrfOwnerAndStrictBody() throws Exception {
@@ -478,12 +479,12 @@ class ReservationIntegrationTests {
     }
 
     @Test void manyRequestsForOneSeatProduceOneHold() throws Exception {
-        Fixture f = fixture(); ExecutorService pool = Executors.newFixedThreadPool(8);
-        try {
+        Fixture f = fixture();
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             long baseline = jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show());
             CountDownLatch start = new CountDownLatch(1);
             List<Future<Boolean>> futures = new java.util.ArrayList<>();
-            for (int i = 0; i < 8; i++) futures.add(pool.submit(() -> { start.await(); try {
+            for (int i = 0; i < 16; i++) futures.add(pool.submit(() -> { start.await(); try {
                 reservations.hold(f.show(), UUID.randomUUID(), List.of(f.seats().get(0))); return true;
             } catch (IllegalStateException expected) { return false; } }));
             start.countDown(); int winners = 0;
@@ -492,12 +493,12 @@ class ReservationIntegrationTests {
             assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
             assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='HELD'", Integer.class, f.show()));
             assertEquals(baseline + 1, jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show()));
-        } finally { pool.shutdownNow(); clean(f); }
+        } finally { clean(f); }
     }
 
     @Test void overlappingGroupsHaveOneWinnerAndNoPartialHold() throws Exception {
-        Fixture f = fixture(List.of("A1", "A2", "A3")); ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
+        Fixture f = fixture(List.of("A1", "A2", "A3"));
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             long baseline = jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show());
             long versions = jdbc.queryForObject("SELECT sum(version) FROM show_seats WHERE show_id=?", Long.class, f.show());
             CountDownLatch start = new CountDownLatch(1);
@@ -511,19 +512,18 @@ class ReservationIntegrationTests {
             assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM show_seats WHERE show_id=? AND status='AVAILABLE'", Integer.class, f.show()));
             assertEquals(versions + 2, jdbc.queryForObject("SELECT sum(version) FROM show_seats WHERE show_id=?", Long.class, f.show()));
             assertEquals(baseline + 1, jdbc.queryForObject("SELECT seat_map_version FROM shows WHERE id=?", Long.class, f.show()));
-        } finally { pool.shutdownNow(); clean(f); }
+        } finally { clean(f); }
     }
 
     @Test void concurrentHoldsHaveOneWinner() throws Exception {
         Fixture f = fixture();
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             CountDownLatch start = new CountDownLatch(1);
             Callable<Boolean> attempt = () -> { start.await(); try { reservations.hold(f.show(), UUID.randomUUID(), List.of(f.seats().get(0))); return true; } catch (IllegalStateException e) { return false; } };
             var a = pool.submit(attempt); var b = pool.submit(attempt); start.countDown();
             assertNotEquals(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS));
             assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM reservations WHERE show_id=?", Integer.class, f.show()));
-        } finally { pool.shutdownNow(); clean(f); }
+        } finally { clean(f); }
     }
 
     @Test void bookingIdempotencyOwnershipAndLifecycle() throws Exception {
@@ -553,8 +553,7 @@ class ReservationIntegrationTests {
     }
     @Test void bookingDeadlineAndConcurrentDifferentKeys() throws Exception {
         Fixture f = fixture(); UUID owner = UUID.randomUUID();
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var hold = reservations.hold(f.show(), owner, f.seats());
             CountDownLatch start = new CountDownLatch(1);
             java.util.function.Function<String, com.ticketlock.booking.dto.BookingOutcome> attempt = key -> {
@@ -568,7 +567,7 @@ class ReservationIntegrationTests {
             var deadlineService = new com.ticketlock.booking.service.BookingService(bookingRepository, bookingRequestRepository, bookingReservationAccess, Clock.fixed(hold.expiresAt(), ZoneOffset.UTC), transactionManager);
             assertEquals("EXPIRED", deadlineService.get(owner, winner.id()).status());
             assertEquals("HELD", reservationWrites.lockReservation(hold.id()).orElseThrow().status());
-        } finally { pool.shutdownNow(); clean(f); }
+        } finally { clean(f); }
     }
 
     @Test void bookingHttpChecksCsrfInputAndOwner() throws Exception {
@@ -669,10 +668,11 @@ class ReservationIntegrationTests {
     @Test void reservationAndBookingHttpEndpointsReturn202ConflictAndPagination() throws Exception {
         Fixture f = fixture(List.of("A1", "A2", "A3"));
         UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
-        ExecutorService pool = Executors.newFixedThreadPool(2);
         CountDownLatch showLocked = new CountDownLatch(1), unlock = new CountDownLatch(1);
         try {
-            var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
+            try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                try {
+                    var csrfCookie = mvc.perform(get("/api/auth/csrf")).andReturn().getResponse().getCookie("XSRF-TOKEN");
             assertNotNull(csrfCookie);
             var customer = user(owner.toString()).roles("CUSTOMER");
 
@@ -762,9 +762,11 @@ class ReservationIntegrationTests {
             mvc.perform(get("/api/v1/bookings?size=101").with(customer))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                } finally {
+                    unlock.countDown();
+                }
+            }
         } finally {
-            unlock.countDown();
-            pool.shutdownNow();
             jdbc.update("DELETE FROM booking_requests WHERE owner_id=?", owner);
             jdbc.update("DELETE FROM reservation_requests WHERE owner_id=?", owner);
             clean(f);

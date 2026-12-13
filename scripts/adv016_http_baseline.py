@@ -238,10 +238,14 @@ WHERE datname=current_database() AND wait_event_type='Lock' AND state='active'
 
 
 def run_load(api: Api, show_id: str, seats: list[str], scenario: str, iteration: int,
-             workers: int, request_count: int, seed: int, lock_args: argparse.Namespace) -> dict[str, object]:
+             workers: int, request_count: int, seed: int, hot_pool_seats: int,
+             lock_args: argparse.Namespace) -> dict[str, object]:
     rng = random.Random(seed)
     if scenario == "hot-seat":
         selected = [seats[0]] * request_count
+    elif scenario == "hot-100":
+        pool = seats[:min(len(seats), hot_pool_seats)]
+        selected = [rng.choice(pool) for _ in range(request_count)]
     else:
         selected = [rng.choice(seats) for _ in range(request_count)]
     run_key = f"adv016-{scenario}-{iteration}-{uuid.uuid4().hex[:8]}"
@@ -319,7 +323,7 @@ def run_load(api: Api, show_id: str, seats: list[str], scenario: str, iteration:
 
 def summarize(results: list[dict[str, object]]) -> list[dict[str, object]]:
     summary = []
-    for scenario in ("hot-seat", "uniform"):
+    for scenario in dict.fromkeys(str(row["scenario"]) for row in results):
         rows = [row for row in results if row["scenario"] == scenario]
         columns = ("request_throughput_per_second", "hold_success_throughput_per_second",
                    "success_percent", "conflict_percent")
@@ -340,6 +344,9 @@ def main() -> int:
     parser.add_argument("--seats", type=int, default=5000)
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--seed", type=int, default=16016)
+    parser.add_argument("--hot-pool-seats", type=int, default=100)
+    parser.add_argument("--scenarios", default="hot-seat,hot-100,uniform",
+                        help="Comma-separated scenarios from: hot-seat, hot-100, uniform")
     parser.add_argument("--pg-container", default="ticketlock-ci-test-postgres-1")
     parser.add_argument("--db-name", default="ticketlock_test")
     parser.add_argument("--db-user", default="ticketlock_test")
@@ -351,8 +358,12 @@ def main() -> int:
                         default=ROOT / "docs" / "advanced" / "sprint-04" / "adv016-results")
     global args
     args = parser.parse_args()
-    if args.workers < 1 or args.requests < 1 or args.seats < 1 or args.iterations < 1:
-        parser.error("workers, requests, seats and iterations must be positive")
+    scenarios = [item.strip() for item in args.scenarios.split(",") if item.strip()]
+    supported_scenarios = {"hot-seat", "hot-100", "uniform"}
+    if not scenarios or any(item not in supported_scenarios for item in scenarios):
+        parser.error("scenarios must be a comma-separated subset of: hot-seat, hot-100, uniform")
+    if args.workers < 1 or args.requests < 1 or args.seats < 1 or args.iterations < 1 or args.hot_pool_seats < 1:
+        parser.error("workers, requests, seats, iterations and hot-pool-seats must be positive")
     if args.requests > 100_000 or args.seats > 100_000:
         parser.error("benchmark limit is 100000 requests/seats")
 
@@ -369,16 +380,16 @@ def main() -> int:
     warm_show, warm_seats = make_show(admin, event_id, labels[:min(args.seats, 500)], f"warmup-{run_id}")
     warm_requests = min(128, max(32, args.workers * 4))
     run_load(customer, warm_show, warm_seats, "uniform", 0, min(args.workers, 8), warm_requests,
-             args.seed, args)
+             args.seed, args.hot_pool_seats, args)
 
     results: list[dict[str, object]] = []
     raw_path = args.output_dir / f"adv016-{run_id}-requests.csv"
     raw_fields = ["scenario", "iteration", "index", "status", "elapsed_ms", "code"]
     for iteration in range(1, args.iterations + 1):
-        for scenario in ("hot-seat", "uniform"):
+        for scenario in scenarios:
             show_id, show_seats = make_show(admin, event_id, labels, f"{scenario}-{iteration}-{run_id}")
             result = run_load(customer, show_id, show_seats, scenario, iteration, args.workers,
-                              args.requests, args.seed + iteration, args)
+                              args.requests, args.seed + iteration, args.hot_pool_seats, args)
             results.append(result)
             with raw_path.open("a", newline="") as raw_file:
                 writer = csv.DictWriter(raw_file, fieldnames=raw_fields)
@@ -409,8 +420,14 @@ def main() -> int:
         "seats_per_show": args.seats,
         "iterations_per_workload": args.iterations,
         "seed": args.seed,
-        "workloads": {"hot-seat": "Every request targets the same published ShowSeat.",
-                      "uniform": "Every request picks one ShowSeat uniformly with replacement from the published show."},
+        "hot_pool_seats": args.hot_pool_seats,
+        "workloads": {
+            key: value for key, value in {
+                "hot-seat": "Every request targets the same published ShowSeat.",
+                "hot-100": f"Every request picks one ShowSeat uniformly with replacement from the first {args.hot_pool_seats} published seats of the show.",
+                "uniform": "Every request picks one ShowSeat uniformly with replacement from the published show.",
+            }.items() if key in scenarios
+        },
         "summary": summarize(results),
         "iterations": results,
         "raw_request_csv": raw_path.name,
