@@ -1,0 +1,40 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'com.ticketlock.benchmarks'
+version = '1.0.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.openjdk.jmh:jmh-core:1.37'
+    annotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
+}
+
+application {
+    mainClass = 'org.openjdk.jmh.Main'
+}
+
+tasks.register('jmh', JavaExec) {
+    group = 'benchmark'
+    description = 'Runs JMH. Pass JMH arguments with --args.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = application.mainClass
+}
+
+tasks.register('correctness', JavaExec) {
+    group = 'verification'
+    description = 'Runs the benchmark correctness harness, outside JMH measurement.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.ticketlock.benchmarks.CorrectnessHarness'
+}

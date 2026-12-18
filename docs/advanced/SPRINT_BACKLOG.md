@@ -290,6 +290,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-017 — Module benchmark và lock baseline
 
+- **Trạng thái: DONE** — [module, correctness harness và raw JMH result](sprint-05/ADV_017_JMH_LOCK_BASELINE.md), hoàn tất ngày 15/12/2026.
+
 - **P0 · M · Phụ thuộc:** ADV-016.
 - **Quyết định:** Tạo module JMH riêng với lock baseline và workload có seed; correctness harness chạy riêng khỏi phép đo.
 - **Phạm vi:** Gradle module JMH độc lập, command/result contract, partition theo show,
@@ -298,6 +300,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
   workload không hết ghế ngay đầu rồi chỉ đo rejection; có raw result và correctness harness.
 
 ### ADV-018 — CAS một ghế trên bitmap word
+
+- **Trạng thái: DONE** — [prototype, correctness harness và raw JMH result](sprint-05/ADV_018_BITMAP_CAS.md), hoàn tất ngày 17/12/2026.
 
 - **P1 · M · Phụ thuộc:** ADV-017.
 - **Quyết định:** Thử CAS trên bitmap cho một ghế trong benchmark; không dùng CAS nhiều word làm transaction nhóm.
