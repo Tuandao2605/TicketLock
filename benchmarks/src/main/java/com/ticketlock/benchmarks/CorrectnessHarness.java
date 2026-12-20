@@ -6,6 +6,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.ticketlock.benchmarks.SeatWorkload.Distribution;
 
@@ -25,6 +27,7 @@ public final class CorrectnessHarness {
 
         checkDeterministicWorkload(seed, shows, seats);
         checkBitmapCas();
+        checkDisruptor();
         LockBaseline baseline = new LockBaseline(shows, seats);
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         CountDownLatch start = new CountDownLatch(1);
@@ -52,7 +55,7 @@ public final class CorrectnessHarness {
                 throw new IllegalStateException("invariant failed: successes=" + successes
                         + ", expected=" + expected + ", heldAfterRun=" + heldAfterRun);
             }
-            System.out.printf("{\"status\":\"PASS\",\"bitmapChecks\":\"PASS\",\"seed\":%d,\"workers\":%d,\"operations\":%d,\"successful\":%d,\"heldAfterRun\":%d}%n",
+            System.out.printf("{\"status\":\"PASS\",\"bitmapChecks\":\"PASS\",\"disruptorChecks\":\"PASS\",\"seed\":%d,\"workers\":%d,\"operations\":%d,\"successful\":%d,\"heldAfterRun\":%d}%n",
                     seed, workers, expected, successes, heldAfterRun);
         } finally {
             pool.shutdownNow();
@@ -88,6 +91,128 @@ public final class CorrectnessHarness {
         require(!reuse.isHeld(0, 63), "slot remained held after current release");
 
         checkSingleWinner();
+    }
+
+    private static void checkDisruptor() throws Exception {
+        checkFailFastWhenRingIsFull();
+        try (DisruptorSeatEngine engine = new DisruptorSeatEngine(1, 128, 64, null)) {
+            int[] callerSeats = {1, 2};
+            DisruptorSeatEngine.CommandResult held = await(engine.hold(0, callerSeats));
+            callerSeats[0] = 99;
+            require(held.status() == DisruptorSeatEngine.ResultStatus.HELD, "group hold failed");
+            require(held.token().seats()[0] == 1 && held.token().seats()[1] == 2,
+                    "producer mutation changed the published command/token");
+
+            DisruptorSeatEngine.CommandResult conflict = await(engine.hold(0, 2, 3));
+            require(conflict.status() == DisruptorSeatEngine.ResultStatus.CONFLICT,
+                    "overlapping group should conflict");
+            List<Integer> heldAfterConflict = await(engine.snapshot(0)).heldSeats();
+            require(heldAfterConflict.equals(List.of(1, 2)),
+                    "group conflict partially held a seat or changed writer state");
+            try {
+                heldAfterConflict.add(7);
+                throw new IllegalStateException("snapshot was mutable");
+            } catch (UnsupportedOperationException expected) {
+                // Immutable snapshot contract.
+            }
+
+            require(await(engine.release(0, held.token())).status() == DisruptorSeatEngine.ResultStatus.RELEASED,
+                    "valid group release failed");
+            DisruptorSeatEngine.GroupToken replacement = await(engine.hold(0, 1)).token();
+            require(await(engine.release(0, held.token())).status() == DisruptorSeatEngine.ResultStatus.STALE_RELEASE,
+                    "stale group token released a reused seat");
+            require(await(engine.snapshot(0)).heldSeats().equals(List.of(1)),
+                    "stale release changed the replacement group's state");
+            require(await(engine.release(0, replacement)).status() == DisruptorSeatEngine.ResultStatus.RELEASED,
+                    "replacement release failed");
+
+            try {
+                engine.failForHarness(0).response().get(5, TimeUnit.SECONDS);
+                throw new IllegalStateException("injected handler exception was not returned to producer");
+            } catch (java.util.concurrent.ExecutionException expected) {
+                require(expected.getCause().getMessage().contains("injected ADV-019"),
+                        "handler exception was not surfaced to the producer");
+            }
+            require(engine.failureCount(0) == 1 && engine.lastFailure(0) != null,
+                    "handler failure was not recorded");
+            DisruptorSeatEngine.GroupToken afterFailure = await(engine.hold(0, 4)).token();
+            require(await(engine.release(0, afterFailure)).status() == DisruptorSeatEngine.ResultStatus.RELEASED,
+                    "writer did not continue after a command exception");
+
+            checkMultipleProducersAndSlotReuse(engine);
+            require(await(engine.snapshot(0)).heldSeats().isEmpty(), "slot reuse left seats held");
+        }
+    }
+
+    private static void checkFailFastWhenRingIsFull() throws Exception {
+        CountDownLatch writerEntered = new CountDownLatch(1);
+        CountDownLatch releaseWriter = new CountDownLatch(1);
+        AtomicBoolean firstCommand = new AtomicBoolean(true);
+        DisruptorSeatEngine.WriterGate gate = () -> {
+            if (firstCommand.compareAndSet(true, false)) {
+                writerEntered.countDown();
+                if (!releaseWriter.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("writer gate timed out");
+            }
+        };
+        try (DisruptorSeatEngine engine = new DisruptorSeatEngine(1, 8, 2,
+                new DisruptorSeatEngine.WriterGate[]{gate})) {
+            DisruptorSeatEngine.Submission first = engine.hold(0, 1);
+            require(first.accepted(), "first command was not accepted");
+            require(writerEntered.await(5, TimeUnit.SECONDS), "writer did not enter test gate");
+            DisruptorSeatEngine.Submission second = engine.hold(0, 2);
+            require(second.accepted(), "ring capacity should accept second command");
+            DisruptorSeatEngine.Submission full = engine.hold(0, 3);
+            require(full.status() == DisruptorSeatEngine.SubmissionStatus.QUEUE_FULL
+                            && full.response().join().status() == DisruptorSeatEngine.ResultStatus.QUEUE_FULL,
+                    "full ring did not fail fast with QUEUE_FULL");
+            releaseWriter.countDown();
+            require(await(first).status() == DisruptorSeatEngine.ResultStatus.HELD, "first queued command failed");
+            require(await(second).status() == DisruptorSeatEngine.ResultStatus.HELD, "second queued command failed");
+        } finally {
+            releaseWriter.countDown();
+        }
+    }
+
+    private static void checkMultipleProducersAndSlotReuse(DisruptorSeatEngine engine) throws Exception {
+        int producers = 8;
+        int iterations = 100;
+        ExecutorService pool = Executors.newFixedThreadPool(producers);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Long>> runs = new ArrayList<>();
+        try {
+            for (int producer = 0; producer < producers; producer++) {
+                final int producerId = producer;
+                runs.add(pool.submit(() -> {
+                    start.await();
+                    long completed = 0;
+                    for (int i = 0; i < iterations; i++) {
+                        int seat = producerId * 2;
+                        DisruptorSeatEngine.CommandResult hold = await(engine.hold(0, seat, seat + 1));
+                        if (hold.status() != DisruptorSeatEngine.ResultStatus.HELD) {
+                            throw new IllegalStateException("producer group hold conflicted unexpectedly");
+                        }
+                        if (await(engine.release(0, hold.token())).status() != DisruptorSeatEngine.ResultStatus.RELEASED) {
+                            throw new IllegalStateException("producer group release failed");
+                        }
+                        completed += 2;
+                    }
+                    return completed;
+                }));
+            }
+            start.countDown();
+            long operations = 0;
+            for (Future<Long> run : runs) operations += run.get();
+            require(operations == (long) producers * iterations * 2,
+                    "multiple producers lost commands while ring slots wrapped");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static DisruptorSeatEngine.CommandResult await(DisruptorSeatEngine.Submission submission)
+            throws Exception {
+        if (!submission.accepted()) throw new IllegalStateException("unexpected queue result: " + submission.status());
+        return submission.response().get(5, TimeUnit.SECONDS);
     }
 
     private static void checkSingleWinner() throws Exception {

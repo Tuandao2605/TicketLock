@@ -312,6 +312,8 @@ Chi tiết các bước, checklist và nghiệm thu: [Sprint 1 chi tiết](sprin
 
 ### ADV-019 — Disruptor single-writer prototype
 
+- **Trạng thái: DONE** — [prototype, fail-fast policy, correctness harness và raw JMH result](sprint-05/ADV_019_DISRUPTOR_SINGLE_WRITER.md), hoàn tất ngày 18/12/2026.
+
 - **P1 · L · Phụ thuộc:** ADV-017.
 - **Quyết định:** Prototype Disruptor với nhiều producer, một writer mỗi partition và ring buffer hữu hạn; chưa tích hợp vào API.
 - **Phạm vi:** MULTI producer, một writer mỗi partition, bounded ring buffer;
